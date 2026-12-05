@@ -1,0 +1,18 @@
+diff --git a/test/registered/unit/managers/test_schedule_policy.py b/test/registered/unit/managers/test_schedule_policy.py
+index 67a05b824ae89a52335b3d233b12ee7f140a9e84..ceb23a1a85fbf514fe096544f10257fb084e3d3b 100644
+--- a/test/registered/unit/managers/test_schedule_policy.py
++++ b/test/registered/unit/managers/test_schedule_policy.py
+@@ -171,11 +171,11 @@ class TestSchedulePolicyHRRN(CustomTestCase):
+                 )
+                 with patch.object(
+                     policy, "_compute_prefix_matches", return_value={duplicate.rid}
+-                ) as match:
++                ):
+                     self.assertEqual(
+                         policy.calc_priority(queue, processed_tokens=1000), expected
+                     )
+-                match.assert_called_once_with(queue, CacheAwarePolicy.HRRN)
++                self.assertEqual(queue, [cold, duplicate, default, warm, flex])
+ 
+     def test_calc_priority_hrrn_large_queue_fcfs(self):
+         queue = [_make_req(str(i), "", [i], priority=i % 3) for i in range(129)]

@@ -1,0 +1,177 @@
+diff --git a/python/sglang/srt/arg_groups/validation_hook.py b/python/sglang/srt/arg_groups/validation_hook.py
+index 35c8a2ad62adbe59db3fcaf8b8008ab61baf2444..df96679cb78799dba9b637b13865a2a05f46f419 100644
+--- a/python/sglang/srt/arg_groups/validation_hook.py
++++ b/python/sglang/srt/arg_groups/validation_hook.py
+@@ -419,8 +419,9 @@ def check_server_args(server_args: Any):
+         assert cfg.schedule_policy in [
+             "fcfs",
+             "lof",
++            "hrrn",
+         ], (
+-            f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{cfg.schedule_policy}' is not supported."
++            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'hrrn'. '{cfg.schedule_policy}' is not supported."
+         )
+         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
+             logger.warning(
+diff --git a/python/sglang/srt/managers/schedule_policy.py b/python/sglang/srt/managers/schedule_policy.py
+index e1fd1892a4151048634571621c1383c51329541f..f3ebdabf8e901f188bdcf44bc1b47213faabf251 100644
+--- a/python/sglang/srt/managers/schedule_policy.py
++++ b/python/sglang/srt/managers/schedule_policy.py
+@@ -317,7 +317,7 @@ class SchedulePolicy:
+             for r in waiting_queue:
+                 match_kv_cache(r, self.tree_cache)
+ 
+-        if self.policy == CacheAgnosticPolicy.FCFS:
++        if policy == CacheAgnosticPolicy.FCFS:
+             if self.enable_priority_scheduling:
+                 SchedulePolicy._sort_by_priority_and_fcfs(
+                     waiting_queue, self.priority_sign
+@@ -334,7 +334,10 @@ class SchedulePolicy:
+                 SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
+             elif policy == CacheAwarePolicy.HRRN:
+                 SchedulePolicy._sort_by_hrrn(
+-                    waiting_queue, temporary_deprioritized, processed_tokens
++                    waiting_queue,
++                    temporary_deprioritized,
++                    processed_tokens,
++                    self.priority_sign if self.enable_priority_scheduling else 0,
+                 )
+             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+                 self._sort_by_shortest_prefill(
+@@ -352,9 +355,7 @@ class SchedulePolicy:
+             else:
+                 raise ValueError(f"Unknown CacheAware Policy: {policy=}")
+         else:
+-            if policy == CacheAgnosticPolicy.FCFS:
+-                pass
+-            elif policy == CacheAgnosticPolicy.LOF:
++            if policy == CacheAgnosticPolicy.LOF:
+                 SchedulePolicy._sort_by_longest_output(
+                     waiting_queue,
+                     self.enable_priority_scheduling,
+@@ -701,9 +702,13 @@ class SchedulePolicy:
+         waiting_queue: List[Req],
+         temporary_deprioritized: Set[int],
+         processed_tokens: int,
++        priority_sign: int = 0,
+     ) -> None:
+         """Highest Response Ratio Next, with token-based aging.
+ 
++        When enabled, priority tiers take precedence over all HRRN decisions,
++        including fully cached and temporarily deprioritized requests.
++
+         Equivalence with classic HRRN when throughput is constant:
+             ratio = 1 + wait_sec / est_prefill_time
+                   = 1 + (processed_tokens - arrival_processed_tokens) / uncached
+@@ -730,7 +735,12 @@ class SchedulePolicy:
+             ratio_delta = waited_tokens / uncached
+             return (-ratio_delta, rid)
+ 
+-        waiting_queue.sort(key=_key)
++        if priority_sign:
++            waiting_queue.sort(
++                key=lambda r: ((r.priority or 0) * priority_sign, _key(r))
++            )
++        else:
++            waiting_queue.sort(key=_key)
+ 
+     @staticmethod
+     def _sort_by_dfs_weight(
+diff --git a/test/registered/unit/managers/test_schedule_policy.py b/test/registered/unit/managers/test_schedule_policy.py
+index a3e767e8cbc1b85d176c3416cb11fcf7e646e4a3..67a05b824ae89a52335b3d233b12ee7f140a9e84 100644
+--- a/test/registered/unit/managers/test_schedule_policy.py
++++ b/test/registered/unit/managers/test_schedule_policy.py
+@@ -11,8 +11,9 @@ from sglang.srt.managers.schedule_policy import (
+ from sglang.srt.mem_cache.radix_cache import RadixCache
+ from sglang.srt.runtime_context import get_context
+ from sglang.srt.sampling.sampling_params import SamplingParams
++from sglang.srt.server_args import ServerArgs
+ from sglang.test.ci.ci_register import register_cpu_ci
+-from sglang.test.test_utils import CustomTestCase
++from sglang.test.test_utils import CustomTestCase, published_topology
+ 
+ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+ 
+@@ -129,6 +130,82 @@ class TestSchedulePolicyHRRN(CustomTestCase):
+         self.assertEqual(waiting_queue[1].rid, "b")
+         self.assertEqual(waiting_queue[2].rid, "c")
+ 
++    def test_priority_hrrn_server_args(self):
++        ServerArgs(
++            model_path="dummy",
++            served_model_name="dummy",
++            device="cpu",
++            chunked_prefill_size=-1,
++            schedule_policy="hrrn",
++            enable_priority_scheduling=True,
++            disable_priority_preemption=True,
++            default_priority_value=1,
++        ).check_server_args()
++
++    def test_calc_priority_hrrn_tiers_and_direction(self):
++        # At equal wait, partial cache hits reduce work and raise the ratio.
++        # A duplicate waits behind its peers even if it has no remaining work.
++        cold = _make_req("cold", "", range(100), priority=2)
++        warm = _make_req("warm", "", range(100), priority=2)
++        duplicate = _make_req("duplicate", "", range(100), priority=2)
++        default = _make_req("default", "", range(5), priority=1)
++        flex = _make_req("flex", "", range(1), priority=0)
++        queue = [cold, duplicate, default, warm, flex]
++        for req in queue:
++            req.arrival_processed_tokens = 0
++        warm.num_matched_prefix_tokens = 90
++        duplicate.num_matched_prefix_tokens = 100
++        default.num_matched_prefix_tokens = 5
++        for enabled, low_first, expected in (
++            (False, False, [default, flex, warm, cold, duplicate]),
++            (True, False, [warm, cold, duplicate, default, flex]),
++            (True, True, [flex, default, warm, cold, duplicate]),
++        ):
++            with self.subTest(enabled=enabled, low_first=low_first):
++                policy = SchedulePolicy(
++                    policy="hrrn",
++                    tree_cache=RadixCache.create_simulated(),
++                    enable_hierarchical_cache=True,
++                    enable_priority_scheduling=enabled,
++                    schedule_low_priority_values_first=low_first,
++                )
++                with patch.object(
++                    policy, "_compute_prefix_matches", return_value={duplicate.rid}
++                ) as match:
++                    self.assertEqual(
++                        policy.calc_priority(queue, processed_tokens=1000), expected
++                    )
++                match.assert_called_once_with(queue, CacheAwarePolicy.HRRN)
++
++    def test_calc_priority_hrrn_large_queue_fcfs(self):
++        queue = [_make_req(str(i), "", [i], priority=i % 3) for i in range(129)]
++        for i, req in enumerate(queue):
++            req.time_stats.wait_queue_entry_time = float(i)
++        queue.reverse()  # Within each tier, distinguish FCFS from input order.
++        for enabled, low_first in ((False, False), (True, False), (True, True)):
++            with self.subTest(enabled=enabled, low_first=low_first):
++                policy = SchedulePolicy(
++                    policy="hrrn",
++                    tree_cache=RadixCache.create_simulated(),
++                    enable_hierarchical_cache=True,
++                    enable_priority_scheduling=enabled,
++                    schedule_low_priority_values_first=low_first,
++                )
++                expected = queue
++                if enabled:
++                    sign = 1 if low_first else -1
++                    expected = sorted(
++                        queue, key=lambda r: (sign * r.priority, int(r.rid))
++                    )
++                with (
++                    published_topology(),
++                    patch.object(policy, "_compute_prefix_matches") as match,
++                ):
++                    self.assertEqual(
++                        policy.calc_priority(queue, processed_tokens=1000), expected
++                    )
++                match.assert_not_called()
++
+ 
+ class TestShortestPrefillFirst(CustomTestCase):
+     def setUp(self):
