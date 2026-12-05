@@ -8,4 +8,4 @@ This stack starts at the [official SGLang v1.0.0 tag](https://github.com/sgl-pro
 python3 scripts/stack.py verify --stack-root versions/v1.0.0 --source /path/to/sglang
 ```
 
-The Git and GHCR version for this release is `sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1`. The producer starts from the official `lmsysorg/sglang:v1.0.0` Linux/amd64 manifest `sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475`. For deployment, pin the Phala registry digest verified by the tag workflow. The consumer records that digest and the resulting compose hash in `Phala-Network/confidential-models`.
+The Git and GHCR version for this release is `sglang-v1.0.0-phala-deepseek-v4.1-tp2-r2`. The producer starts from the official `lmsysorg/sglang:v1.0.0` Linux/amd64 manifest `sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475`. For deployment, pin the Phala registry digest verified by the tag workflow. The consumer records that digest and the resulting compose hash in `Phala-Network/confidential-models`.
