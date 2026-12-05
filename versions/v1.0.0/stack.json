@@ -7,8 +7,8 @@
   },
   "engine": {
     "repository": "https://github.com/Phala-Network/sglang",
-    "commit": "33b95ed82af9c4dcb903ebc1c5764a6b01560e8d",
-    "tree": "ca095f8791948416954e88435e4f1735bb024a5d",
+    "commit": "bb3888907d9c6aa4c09885fd86d0a3ea1e075ffc",
+    "tree": "154a539fa982a470a176506157cd49fcd51fb03c",
     "version_line": "v1.0.0",
     "navigation_branch": "deploy/deepseek-v41-tp2-v1.0.0"
   },
@@ -170,6 +170,40 @@
         "test/registered/unit/multimodal/test_base_processor_bad_input.py",
         "test/registered/unit/observability/test_req_time_stats.py",
         "test/registered/unit/spec/test_dspark_accept_tail.py"
+      ]
+    },
+    {
+      "id": "v100-0006",
+      "path": "patches/build/0006-require-released-qualified-source.patch",
+      "owner": "build",
+      "title": "Promote the qualified PR image from an explicit source release",
+      "source_parent": "33b95ed82af9c4dcb903ebc1c5764a6b01560e8d",
+      "source_commit": "1c6aae91b6079e3c2c22f322915c2bc8dcc3ce1c",
+      "result_tree": "6b67f6c38cb6928c24d8a190b845c2f1848d1127",
+      "sha256": "feb60b8e76a4cc8bb5e8316363eaadb96557807b505a43f1f5595a43ffd31da3",
+      "apply_after": [
+        "v100-0005"
+      ],
+      "changed_files": [
+        ".github/workflows/phala-source-check.yml",
+        "docker/phala/v1.0.0/qualify.sh",
+        "docker/phala/v1.0.0/review.sh"
+      ]
+    },
+    {
+      "id": "v100-0007",
+      "path": "patches/models/deepseek/0007-reasoning-response-fixture.patch",
+      "owner": "models/deepseek",
+      "title": "Use v1.0 weight-version metadata in the reasoning response regression",
+      "source_parent": "1c6aae91b6079e3c2c22f322915c2bc8dcc3ce1c",
+      "source_commit": "bb3888907d9c6aa4c09885fd86d0a3ea1e075ffc",
+      "result_tree": "154a539fa982a470a176506157cd49fcd51fb03c",
+      "sha256": "785f6707c32b5add8ce9efbdbe0818aa62e02933562e9c997550e62b44951e06",
+      "apply_after": [
+        "v100-0006"
+      ],
+      "changed_files": [
+        "test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py"
       ]
     }
   ],
