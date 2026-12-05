@@ -7,10 +7,10 @@
   },
   "engine": {
     "repository": "https://github.com/Phala-Network/sglang",
-    "commit": "bb3888907d9c6aa4c09885fd86d0a3ea1e075ffc",
-    "tree": "154a539fa982a470a176506157cd49fcd51fb03c",
+    "commit": "8379f658f240f6b9a2955c6da60491e5d08d5063",
+    "tree": "43916e270384fc2d5c33810c1aaad7533a5d0125",
     "version_line": "v1.0.0",
-    "navigation_branch": "deploy/deepseek-v41-tp2-v1.0.0"
+    "navigation_branch": "release/deepseek-v100-tp2-r2"
   },
   "patches": [
     {
@@ -205,11 +205,29 @@
       "changed_files": [
         "test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py"
       ]
+    },
+    {
+      "id": "v100-0008",
+      "path": "patches/build/0008-bind-r2-release-to-the-qualified-source-tree.patch",
+      "owner": "build",
+      "title": "Bind the DeepSeek r2 release to the qualified source tree",
+      "source_parent": "bb3888907d9c6aa4c09885fd86d0a3ea1e075ffc",
+      "source_commit": "8379f658f240f6b9a2955c6da60491e5d08d5063",
+      "result_tree": "43916e270384fc2d5c33810c1aaad7533a5d0125",
+      "sha256": "ecd87b5df32d819ef7c1cf719fe62c8677695de915e013ce3b9a6f0f30445c2a",
+      "apply_after": [
+        "v100-0007"
+      ],
+      "changed_files": [
+        ".github/workflows/phala-source-check.yml",
+        "docker/phala/v1.0.0/image.py",
+        "docker/phala/v1.0.0/review.sh"
+      ]
     }
   ],
   "governor": {
     "selected": false,
     "embedded": false
   },
-  "release_tag": "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1"
+  "release_tag": "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r2"
 }
