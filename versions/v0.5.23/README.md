@@ -13,6 +13,18 @@ verify and draft extend, and the decode tail of mixed batches. Context
 prefill uses E4M3 queries. The seventh entry adds the pinned-base release
 recipe and its final-image checks.
 
+Entries 8–13 reproduce the confidential DeepSeek V4.1 TP2 engine at
+`40d77cec7b9096a33e1c7db55f270c1091a213a3`. Entries 14–16 carry three
+upstream backports reviewed against that engine: DSpark verify bookkeeping
+([#37472](https://github.com/sgl-project/sglang/pull/37472)), per-rank host
+memory accounting for explicit HiCache sizes
+([#52120](https://github.com/sgl-project/sglang/pull/52120),
+[#27267](https://github.com/sgl-project/sglang/pull/27267)), and prompt-end
+checkpointing after a sliding-window branch
+([#50059](https://github.com/sgl-project/sglang/pull/50059)).
+The host budget covers requested tensor bytes. Pinned allocator overhead and
+other guest memory consumers still need headroom.
+
 Apply [series](series) in order. Use the exporter to verify exact patch bytes
 and complete tree replay.
 

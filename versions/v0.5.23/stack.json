@@ -7,10 +7,10 @@
   },
   "engine": {
     "repository": "https://github.com/Phala-Network/sglang",
-    "commit": "1c9a64c947af8fd05cf2a813111d919e3e682146",
-    "tree": "4631df1ef06df40ab9774e8c238cad337b052402",
+    "commit": "74c7e983d1e7206c263cc29f19f0ca86fb68a930",
+    "tree": "fc9e088c7cc88c6c75463f8f3308e2a95d5808c3",
     "version_line": "v0.5.23",
-    "navigation_branch": "codex/sglang-v0.5.23-maintenance"
+    "navigation_branch": "review/usw16-dsv41-stable-backports-20261205"
   },
   "patches": [
     {
@@ -347,12 +347,213 @@
         ".github/workflows/phala-source-check.yml",
         "docker/phala/v0.5.23/Dockerfile.bf16-q"
       ]
+    },
+    {
+      "id": "v0523-0008",
+      "path": "patches/models/deepseek/0008-engram-placement.patch",
+      "owner": "deepseek-family-conditional",
+      "title": "[Feat] dsv41: Choose where Engram tables live with `--engram-config` (#46893)",
+      "source_parent": "1c9a64c947af8fd05cf2a813111d919e3e682146",
+      "source_commit": "db97f0253b6a3639d2713c17d39b0d2d54a95ebd",
+      "result_tree": "24a7d4d47b706b6ddb00b37e64cfebd23874ab51",
+      "sha256": "94cf2139a5a28de1fc83361bd3c0b1240affaa4c5b8c0054cb3f576601470f92",
+      "apply_after": [
+        "v0523-0007"
+      ],
+      "changed_files": [
+        "docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx",
+        "docs/docs.json",
+        "docs/docs/advanced_features/engram.mdx",
+        "docs/docs/advanced_features/server_arguments.mdx",
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+        "python/sglang/srt/arg_groups/engram_config.py",
+        "python/sglang/srt/arg_groups/field_order.py",
+        "python/sglang/srt/arg_groups/fields/exec_.py",
+        "python/sglang/srt/environ.py",
+        "python/sglang/srt/layers/engram.py",
+        "python/sglang/test/dsv41_flash_common.py",
+        "test/registered/unit/models/test_deepseek_v4_amd_tp4.py"
+      ]
+    },
+    {
+      "id": "v0523-0009",
+      "path": "patches/models/deepseek/0009-td-private-engram.patch",
+      "owner": "deepseek-family-conditional",
+      "title": "dsv41: Engram tables in TD-private host memory (--engram-config placement cpu_private)",
+      "source_parent": "db97f0253b6a3639d2713c17d39b0d2d54a95ebd",
+      "source_commit": "64c3ec4fc4f078d6ce843a07da02ea3996a23299",
+      "result_tree": "e49c13c1c4c6b70d435b5ac64d32e43fa27a3012",
+      "sha256": "6690c9f388fb596fb09c39ca617376190c2bb7c87911b31158079ddef6913966",
+      "apply_after": [
+        "v0523-0008"
+      ],
+      "changed_files": [
+        "python/sglang/kernels/ops/embeddings/engram_gather.py",
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+        "python/sglang/srt/arg_groups/engram_config.py",
+        "python/sglang/srt/environ.py",
+        "python/sglang/srt/layers/engram.py",
+        "python/sglang/srt/layers/engram_staging.py",
+        "python/sglang/srt/model_executor/model_runner.py",
+        "test/registered/unit/layers/test_engram_private.py"
+      ]
+    },
+    {
+      "id": "v0523-0010",
+      "path": "patches/models/deepseek/0010-private-engram-check.patch",
+      "owner": "deepseek-family-conditional",
+      "title": "dsv41: GPU check of the cpu_private engram lookup",
+      "source_parent": "64c3ec4fc4f078d6ce843a07da02ea3996a23299",
+      "source_commit": "5b1ec089259ba5517b48ed98076fc8e37d38cea9",
+      "result_tree": "62a2207635e5eeebbd59db243a9d6e0b7d84dc8c",
+      "sha256": "59f9feea99a471b35a461a02cdd588a2a87e53b60fae0bfd73288a71cd58d79b",
+      "apply_after": [
+        "v0523-0009"
+      ],
+      "changed_files": [
+        "test/manual/layers/test_engram_private_gpu.py",
+        "test/registered/unit/layers/test_engram_private.py"
+      ]
+    },
+    {
+      "id": "v0523-0011",
+      "path": "patches/models/deepseek/0011-guard-private-engram.patch",
+      "owner": "deepseek-family-conditional",
+      "title": "dsv41: guard the cpu_private engram lookup against unsupported paths",
+      "source_parent": "5b1ec089259ba5517b48ed98076fc8e37d38cea9",
+      "source_commit": "fbde9528fd62313ab6d83d31f44526b02a92face",
+      "result_tree": "5ee82f076d6ff261b45fc154b7b019311ba69786",
+      "sha256": "78f5c06955c560c79994404040a384905a1057fb4fd770db26079826d38e80a2",
+      "apply_after": [
+        "v0523-0010"
+      ],
+      "changed_files": [
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+        "python/sglang/srt/layers/engram.py",
+        "python/sglang/srt/layers/engram_staging.py",
+        "test/manual/layers/test_engram_private_gpu.py"
+      ]
+    },
+    {
+      "id": "v0523-0012",
+      "path": "patches/models/deepseek/0012-inline-private-engram-gather.patch",
+      "owner": "deepseek-family-conditional",
+      "title": "dsv41: cpu_private gathers small forwards inline, on 4 threads",
+      "source_parent": "fbde9528fd62313ab6d83d31f44526b02a92face",
+      "source_commit": "229de9709ec4833bade0529e32db42bbefd0726a",
+      "result_tree": "838a3b70b9df48d57bff0d93a279693e984e4882",
+      "sha256": "a7d9192de670c377014f619e67afd4d223a00b159d4907d409b68143f931616b",
+      "apply_after": [
+        "v0523-0011"
+      ],
+      "changed_files": [
+        "python/sglang/srt/environ.py",
+        "python/sglang/srt/layers/engram_staging.py",
+        "test/registered/unit/layers/test_engram_private.py"
+      ]
+    },
+    {
+      "id": "v0523-0013",
+      "path": "patches/common/0013-dsv41-tp2-native-hicache.patch",
+      "owner": "common-with-runtime-guards",
+      "title": "Serve DeepSeek V4.1 TP2 with attested model files and native host HiCache",
+      "source_parent": "229de9709ec4833bade0529e32db42bbefd0726a",
+      "source_commit": "40d77cec7b9096a33e1c7db55f270c1091a213a3",
+      "result_tree": "2c95812292d7f45b17034d2bebdbf9f20d27bd21",
+      "sha256": "96deeda5bd6b66a26f7d3da488bbebcfc994fd863359a8e86960a6f66e4de605",
+      "apply_after": [
+        "v0523-0012"
+      ],
+      "changed_files": [
+        ".github/workflows/phala-source-check.yml",
+        "docker/phala/v0.5.23/dsv41-models/models.lock.json",
+        "docker/phala/v0.5.23/dsv41-models/prepare_models.py",
+        "docker/phala/v0.5.23/dsv41-models/test_prepare_models.py",
+        "docker/phala/v0.5.23/dsv41_image.py",
+        "docs/docs/advanced_features/engram.mdx",
+        "docs/docs/advanced_features/hicache_best_practices.mdx",
+        "docs/docs/advanced_features/server_arguments.mdx",
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+        "python/sglang/srt/arg_groups/engram_config.py",
+        "python/sglang/srt/arg_groups/fields/exec_.py",
+        "python/sglang/srt/environ.py",
+        "python/sglang/srt/lora/backend/base_backend.py",
+        "python/sglang/srt/lora/backend/triton_backend.py",
+        "python/sglang/srt/lora/layers.py",
+        "python/sglang/srt/lora/lora_manager.py",
+        "python/sglang/srt/lora/mem_pool.py",
+        "python/sglang/srt/lora/utils.py",
+        "python/sglang/srt/mem_cache/pool_host/base.py",
+        "python/sglang/srt/mem_cache/pool_host/common.py",
+        "python/sglang/srt/models/deepseek_common/moe_transport.py",
+        "python/sglang/srt/models/deepseek_v4.py",
+        "test/registered/unit/layers/test_engram_private.py",
+        "test/registered/unit/mem_cache/test_hicache_host_register.py",
+        "test/registered/unit/models/test_deepseek_v4_lora_targets.py"
+      ]
+    },
+    {
+      "id": "v0523-0014",
+      "path": "patches/common/0014-dspark-accepted-tail.patch",
+      "owner": "common-with-runtime-guards",
+      "title": "Keep DSPARK verify rows and rejected tails in range",
+      "source_parent": "40d77cec7b9096a33e1c7db55f270c1091a213a3",
+      "source_commit": "e20cf7b32dbbd686b0ddc5a8ada33aaed8a094ef",
+      "result_tree": "fe8c9cd41c25f87c065868659d3f464e51786849",
+      "sha256": "98a97b0cb0f87a309a4aa9faff7c9d69f0cb51f405d7ba3d0838905f163c19dc",
+      "apply_after": [
+        "v0523-0013"
+      ],
+      "changed_files": [
+        "python/sglang/kernels/ops/speculative/dspark/dspark_accept.py",
+        "python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py",
+        "python/sglang/kernels/ops/speculative/dspark/static_accept_tail.py",
+        "python/sglang/srt/speculative/dflash_utils.py",
+        "test/registered/spec/dspark/test_dspark_kernel_parity.py",
+        "test/registered/unit/spec/test_dspark_accept_tail.py"
+      ]
+    },
+    {
+      "id": "v0523-0015",
+      "path": "patches/common/0015-explicit-host-budget.patch",
+      "owner": "common-with-runtime-guards",
+      "title": "Book explicit HiCache host pools against one per-rank snapshot",
+      "source_parent": "e20cf7b32dbbd686b0ddc5a8ada33aaed8a094ef",
+      "source_commit": "3180cf75ce682c1f5471ce99f30f5b9228a47182",
+      "result_tree": "0d377345c6eed7941b933c0882a0cf84123ce1d8",
+      "sha256": "fbcc3e38f1db3d871204f962376d9fcf54d0380e33c8a46ba70433c1ed585fe5",
+      "apply_after": [
+        "v0523-0014"
+      ],
+      "changed_files": [
+        "docs/docs/advanced_features/hicache_best_practices.mdx",
+        "python/sglang/srt/mem_cache/hicache_auto_size.py",
+        "python/sglang/srt/mem_cache/memory_pool_host.py",
+        "test/registered/unit/mem_cache/test_hicache_auto_size.py"
+      ]
+    },
+    {
+      "id": "v0523-0016",
+      "path": "patches/common/0016-swa-branch-prompt-end.patch",
+      "owner": "common-with-runtime-guards",
+      "title": "Preserve the prompt-end SWA window after a branch checkpoint",
+      "source_parent": "3180cf75ce682c1f5471ce99f30f5b9228a47182",
+      "source_commit": "74c7e983d1e7206c263cc29f19f0ca86fb68a930",
+      "result_tree": "fc9e088c7cc88c6c75463f8f3308e2a95d5808c3",
+      "sha256": "04af8fcd2b6916a146e6e3effb5539fa17935d051a9c8e435f0b99a34111b69a",
+      "apply_after": [
+        "v0523-0015"
+      ],
+      "changed_files": [
+        "python/sglang/srt/mem_cache/unified_radix_cache.py",
+        "test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_core.py"
+      ]
     }
   ],
   "governor": {
     "selected": false,
     "embedded": false
   },
-  "qualification": "The BF16 Q backend is byte-identical to the B300 development candidate that passed width-1 and width-4 kernel tests and CUDA Graph replay. Final immutable image verification is recorded with the release.",
-  "composition": "Apply the complete ordered version stack before importing or running the engine; shared context hooks and conditional Qwen policy are cross-layer dependencies, not standalone qualified intermediate engines."
+  "qualification": "Source candidate for the confidential TP2 workload. The BF16 Q release and the private TP2 image have distinct immutable source and image receipts. The appended runtime backports require their own final-image and two-B300 qualification.",
+  "composition": "Apply the complete ordered version stack. Shared serving fixes and conditional Qwen and DeepSeek behavior are integrated in the engine source."
 }

@@ -1,0 +1,175 @@
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+index 75c0704c9cf4a5a51b25ec8f0d1efa49d66ca5f5..1c76da8197908fb7c5b1982cbcc9469f69d56d85 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_accept.py
+@@ -876,7 +876,8 @@ def cap_correct_len(
+     verify_lens: torch.Tensor,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     ell_r = (verify_lens.to(device=correct_len.device) - 1).to(correct_len.dtype)
+-    capped = torch.minimum(correct_len, ell_r)
++    # Padded rows have no verify candidates, but the bonus gather still indexes them.
++    capped = torch.clamp(torch.minimum(correct_len, ell_r), min=0)
+     cap_trim_lens = correct_len - capped
+     return capped, cap_trim_lens
+ 
+@@ -896,7 +897,7 @@ def _cap_correct_len_kernel(
+     cl = tl.load(correct_len_ptr + offs, mask=mask, other=0).to(tl.int64)
+     vl = tl.load(verify_lens_ptr + offs, mask=mask, other=0).to(tl.int64)
+     ell = vl - 1
+-    capped = tl.minimum(cl, ell)
++    capped = tl.maximum(tl.minimum(cl, ell), 0)
+     trim = cl - capped
+     tl.store(capped_ptr + offs, capped, mask=mask)
+     tl.store(trim_ptr + offs, trim, mask=mask)
+diff --git a/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py b/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
+index d11e3f7a44a56d6ced6c5d5da7d8c95cfc50173b..0a69a82fea385be85a99dda5e4d5543021c637df 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
++++ b/python/sglang/kernels/ops/speculative/dspark/dspark_verify_window.py
+@@ -776,15 +776,19 @@ def build_out_tokens(
+     verify_num_draft_tokens: int,
+     gamma: int,
+ ) -> torch.Tensor:
++    """Return accepted drafts, the bonus token, and zero-filled tail slots."""
+     bs = draft_tokens.shape[0]
+-    out_tokens = torch.empty(
++    out_tokens = torch.zeros(
+         (bs, verify_num_draft_tokens),
+         dtype=torch.int64,
+         device=draft_tokens.device,
+     )
+-    out_tokens[:, :gamma].copy_(draft_tokens)
+-    out_tokens[:, gamma].fill_(0)
+-    out_tokens.scatter_(1, correct_len.to(torch.int64)[:, None], bonus[:, None])
++    correct_len = correct_len.to(torch.int64)
++    keep = (
++        torch.arange(gamma, device=draft_tokens.device)[None, :] < correct_len[:, None]
++    )
++    out_tokens[:, :gamma] = torch.where(keep, draft_tokens.to(torch.int64), 0)
++    out_tokens.scatter_(1, correct_len[:, None], bonus[:, None])
+     return out_tokens
+ 
+ 
+@@ -808,7 +812,8 @@ def _build_out_tokens_kernel(
+     bonus = tl.load(bonus_ptr + b, mask=mask, other=0)
+     draft_mask = mask & (k < gamma)
+     draft = tl.load(draft_tokens_ptr + b * gamma + k, mask=draft_mask, other=0)
+-    val = tl.where(k == cl, bonus, tl.where(k < gamma, draft, 0))
++    # Rejected drafts must not reach downstream token gathers.
++    val = tl.where(k == cl, bonus, tl.where(k < cl, draft, 0))
+     tl.store(out_ptr + offs, val.to(tl.int64), mask=mask)
+ 
+ 
+diff --git a/python/sglang/kernels/ops/speculative/dspark/static_accept_tail.py b/python/sglang/kernels/ops/speculative/dspark/static_accept_tail.py
+index 416b30965751c17d00a99ec8804beff10b15a6eb..249ff43055bcb3db604a489aca6c457c0d662599 100644
+--- a/python/sglang/kernels/ops/speculative/dspark/static_accept_tail.py
++++ b/python/sglang/kernels/ops/speculative/dspark/static_accept_tail.py
+@@ -89,7 +89,9 @@ def _static_accept_tail_kernel(
+     tl.store(cap_trim_out_ptr + row, 0)
+     tl.store(commit_out_ptr + row, commit)
+     tl.store(new_seq_out_ptr + row, new_seq)
+-    token = tl.where(offs == correct, bonus, tl.where(in_draft, drafts.to(tl.int64), 0))
++    token = tl.where(
++        offs == correct, bonus, tl.where(offs < correct, drafts.to(tl.int64), 0)
++    )
+     tl.store(out_tokens_ptr + row * out_tokens_stride + offs, token, mask=in_t)
+     if HAS_GATED:
+         verify_len = tl.load(verify_lens_ptr + row)
+@@ -239,7 +241,8 @@ def static_accept_tail_torch(
+     commit_lens_out[:bs].copy_(commit)
+     new_seq_lens_out[:bs].copy_(new_seq)
+     tokens = torch.zeros((bs, T), dtype=torch.int64, device=candidates.device)
+-    tokens[:, :gamma] = candidates[:, 1:]
++    keep = torch.arange(gamma, device=candidates.device)[None, :] < correct[:, None]
++    tokens[:, :gamma] = torch.where(keep, candidates[:, 1:].to(torch.int64), 0)
+     tokens.scatter_(1, correct.long()[:, None], bonus[:, None])
+     out_tokens_out[:bs].copy_(tokens)
+     if gated_commit_lens_out is not None:
+diff --git a/python/sglang/srt/speculative/dflash_utils.py b/python/sglang/srt/speculative/dflash_utils.py
+index 6deb4facf50db0ae656f8365f2bddd5a1005988f..81cb8bf20919c4e6eb519e7743c138b9599c6788 100644
+--- a/python/sglang/srt/speculative/dflash_utils.py
++++ b/python/sglang/srt/speculative/dflash_utils.py
+@@ -310,13 +310,15 @@ def _get_or_create_chain_verify_buffers(
+         retrieve_next_sibling = torch.full(
+             (new_cap, draft_token_num), -1, dtype=torch.int64, device=device
+         )
+-        predicts = torch.empty(
++        # The accept kernel skips rows with no verify candidates (padded graph
++        # rows); zeros keep their first-use slots in range for the bonus gather.
++        predicts = torch.zeros(
+             (new_cap * draft_token_num,), dtype=torch.int32, device=device
+         )
+-        accept_index = torch.empty(
++        accept_index = torch.zeros(
+             (new_cap, draft_token_num), dtype=torch.int32, device=device
+         )
+-        accept_token_num = torch.empty((new_cap,), dtype=torch.int32, device=device)
++        accept_token_num = torch.zeros((new_cap,), dtype=torch.int32, device=device)
+         cached = {
+             "cap_bs": int(new_cap),
+             "retrieve_index": retrieve_index,
+diff --git a/test/registered/spec/dspark/test_dspark_kernel_parity.py b/test/registered/spec/dspark/test_dspark_kernel_parity.py
+index 3d8d4c5a75461e3cbab69b96769a6f9fa467eb29..fa41bfefe758501179069548d1175078d409d4cf 100644
+--- a/test/registered/spec/dspark/test_dspark_kernel_parity.py
++++ b/test/registered/spec/dspark/test_dspark_kernel_parity.py
+@@ -107,14 +107,24 @@ def _case_build_out_tokens(tc):
+     for cl_dtype in (torch.int32, torch.int64):
+         # Bonus insertion swept through every position 0..gamma.
+         cl = (torch.arange(bs, device=DEVICE) % (gamma + 1)).to(cl_dtype)
+-        tc._parity(
++        draft_tokens = _ri(1, VOCAB, (bs, gamma))
++        pos = torch.arange(gamma + 1, device=DEVICE)[None, :]
++        draft_tokens.masked_fill_(pos[:, :gamma] >= cl[:, None], VOCAB + 10_000)
++        bonus = _ri(1, VOCAB, (bs,))
++        got, _ = tc._parity(
+             dspark_verify_window.BuildOutTokens,
+-            draft_tokens=_ri(0, VOCAB, (bs, gamma)),
++            draft_tokens=draft_tokens,
+             correct_len=cl,
+-            bonus=_ri(0, VOCAB, (bs,)),
++            bonus=bonus,
+             verify_num_draft_tokens=gamma + 1,
+             gamma=gamma,
+         )
++        # Every slot can reach a vocab-sized lookup, including rejected positions.
++        tc.assertTrue(((got >= 0) & (got < VOCAB)).all().item())
++        tc.assertTrue((got[pos > cl[:, None]] == 0).all().item())
++        tc._eq(got.gather(1, cl.long()[:, None]).flatten(), bonus)
++        keep = pos[:, :gamma] < cl[:, None]
++        tc._eq(got[:, :gamma][keep], draft_tokens[keep])
+ 
+ 
+ def _case_build_ragged_verify_window(tc):
+@@ -148,9 +158,14 @@ def _case_cap_correct_len(tc):
+     torch.manual_seed(6)
+     bs, nd = 64, 6
+     verify_lens = _ri(1, nd + 1, (bs,), torch.int32)
++    verify_lens[::2] = 0  # Padded graph rows still feed the bonus gather.
+     for cl_dtype in (torch.int32, torch.int64):
+         cl = (torch.arange(bs, device=DEVICE) % (nd + 1)).to(cl_dtype)
+-        tc._parity(dspark_accept.CapCorrectLen, correct_len=cl, verify_lens=verify_lens)
++        (capped, trim), _ = tc._parity(
++            dspark_accept.CapCorrectLen, correct_len=cl, verify_lens=verify_lens
++        )
++        tc.assertTrue((capped[::2] == 0).all().item())
++        tc._eq(trim[::2], cl[::2])
+ 
+ 
+ def _case_causal_swa_page_indices(tc):
+diff --git a/test/registered/unit/spec/test_dspark_accept_tail.py b/test/registered/unit/spec/test_dspark_accept_tail.py
+index bcae360ae0f5a170d6678390d77781c2feeb9b68..773ebbeb3deabd73256a6f503a80c0549ff42ac6 100644
+--- a/test/registered/unit/spec/test_dspark_accept_tail.py
++++ b/test/registered/unit/spec/test_dspark_accept_tail.py
+@@ -106,6 +106,13 @@ class TestAcceptTailParity(CustomTestCase):
+             self.assertTrue(
+                 torch.equal(got[field].cpu().long(), value.cpu().long()), field
+             )
++        # A vocab lookup can consume the whole graph output, including its tail.
++        cols = torch.arange(STRIDE)[None, :]
++        expected = torch.zeros_like(graph.out_tokens)
++        accepted = cols[:, :-1] < graph.correct_len[:, None]
++        expected[:, :-1] = torch.where(accepted, draft_tokens, 0)
++        expected.scatter_(1, graph.correct_len[:, None], graph.bonus[:, None])
++        self.assertTrue(torch.equal(graph.out_tokens, expected))
+         self.assertEqual(
+             [site for site, _ in graph_sync.calls],
+             [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3,
