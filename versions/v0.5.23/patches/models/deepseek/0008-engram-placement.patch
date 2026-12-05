@@ -1,0 +1,634 @@
+diff --git a/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx b/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx
+index b587456f1b8fb31ff977c6a92141ef586545962a..07ddd639c5025ce01daaf578c02122c5a3d36698 100644
+--- a/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx
++++ b/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx
+@@ -103,7 +103,7 @@ import { agentx } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1.jsx";
+ 
+ **Sparse retrieval.** KV source layers and index source layers are different lists — four of the former, eight of the latter. The four extra index layers produce no keys at all; they re-score layer 20's keys with their own query, so retrieval decisions are made twice as often as keys are stored. Each retrieving layer picks a top-512 candidate set.
+ 
+-**Engram.** An additive n-gram hash memory at two layers. Token ids are normalized *before* hashing, so `" The"`, `"the"` and `"THE"` cannot fork into separate rows. Its two fp8 tables are the largest single block of weight in the checkpoint, and by default they load row-sharded across the TP group, which costs an all-reduce per engram layer. `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` (**opt-in**) moves them to host memory instead: the freed HBM goes to the KV pool and output is bitwise unchanged — at the cost of host RAM, a longer load, and needing huge-page backing to keep the gather cheap. `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT` trades the two all-reduces for page size: `shared` (the default) maps a single copy all ranks read and needs no reduce; `per_rank` splits that same table into one shard per rank and keeps the reduce, but is the only one the kernel reliably backs with 2 MiB pages.
++**Engram.** An additive n-gram hash memory at two layers. Token ids are normalized *before* hashing, so `" The"`, `"the"` and `"THE"` cannot fork into separate rows. Its two fp8 tables are the largest single block of weight in the checkpoint, and by default they load row-sharded across the TP group in GPU memory, which costs a collective per engram layer. `--engram-config` chooses where they live: `'{"placement": "cpu"}'` moves them to host memory, one huge-page-backed shard per rank, so the freed HBM goes to the KV pool, at the cost of host RAM and a longer load; `'{"lookup": "peer_read"}'` keeps them on the GPUs and reads each row from the GPU that holds it, with no collective. Output is bitwise unchanged either way; see [Engram tables](/docs/advanced_features/engram) for the trade-offs and the deprecated environment variables this replaces.
+ 
+ **SWA bounded replay.** Decoder SWA bounded replay runs the early layers over the whole extend and the late layers over only each request’s last 128 tokens, sharing late-layer KV from source layer 20. It defaults on for supported CUDA/HIP configurations without context parallelism, including both PD roles on CUDA. Encoder SWA replay can be combined with decoder replay, subject to encoder-specific validation. Eager and breakable prefill are supported; full prefill graphs keep it disabled. With DP attention, automatic enablement requires attention TP 1 and the `none` or `megamoe` MoE backend on CUDA, or `none` on HIP. Use `--enable-decoder-swa-bounded-replay` to explicitly enable replay, subject to compatibility validation. Bounded replay is not numerically equivalent to full prefill. A request for prompt logprobs or for every hidden state runs its whole prompt through the late layers with full sliding windows; other requests, including their output-token logprobs, use the bounded computation. Use `--no-enable-decoder-swa-bounded-replay` to retain full prefill, for example for RL rollouts whose logprobs must match the trainer.
+ 
+@@ -247,8 +247,6 @@ The braced values in the command follow concurrency:
+ ```bash Command
+ SGLANG_DEFAULT_THINKING=1 \
+ SGLANG_DSV41_REASONING_EFFORT=high \
+-SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1 \
+-SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank \
+ SGLANG_USE_AITER=1 \
+ SGLANG_USE_ROCM700A=0 \
+ TORCH_BLAS_PREFER_HIPBLASLT=1 \
+@@ -262,6 +260,7 @@ GPU_MAX_HW_QUEUES=2 \
+ sglang serve \
+   --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+   --trust-remote-code \
++  --engram-config '{"placement": "cpu"}' \
+   --tp {2 or 4} \
+   --ep-size 1 \
+   --speculative-algorithm DSPARK \
+@@ -296,8 +295,6 @@ sglang serve \
+ ```bash Command
+ SGLANG_DEFAULT_THINKING=1 \
+ SGLANG_DSV41_REASONING_EFFORT=high \
+-SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1 \
+-SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank \
+ SGLANG_USE_AITER=1 \
+ SGLANG_USE_ROCM700A=0 \
+ TORCH_BLAS_PREFER_HIPBLASLT=1 \
+@@ -316,6 +313,7 @@ SGLANG_AITER_CAPTURE_COPY_IN=1 \
+ sglang serve \
+   --model-path deepseek-ai/DeepSeek-V4.1-Flash \
+   --trust-remote-code \
++  --engram-config '{"placement": "cpu"}' \
+   --tp 2 \
+   --attn-dp-size 2 \
+   --ep-size 1 \
+diff --git a/docs/docs.json b/docs/docs.json
+index 19430d65ad09b6e8dccbcc837f461cc87e74e944..78ccfd6282fc857daafd3e617ed310cd9da098be 100644
+--- a/docs/docs.json
++++ b/docs/docs.json
+@@ -958,6 +958,7 @@
+               "docs/advanced_features/dcp",
+               "docs/advanced_features/expert_parallelism",
+               "docs/advanced_features/paged_experts",
++              "docs/advanced_features/engram",
+               "docs/advanced_features/lora",
+               "docs/advanced_features/pd_disaggregation",
+               "docs/advanced_features/epd_disaggregation",
+diff --git a/docs/docs/advanced_features/engram.mdx b/docs/docs/advanced_features/engram.mdx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4923ad7374d884d555a2a0ed0ef59c6ffd2f1d1
+--- /dev/null
++++ b/docs/docs/advanced_features/engram.mdx
+@@ -0,0 +1,79 @@
++---
++title: "Engram Tables"
++metatags:
++    description: "SGLang Engram tables: choose where DeepSeek-V4.1's Engram n-gram tables live (GPU or pinned host memory), how many copies there are, and how a rank reads rows another rank holds, with --engram-config."
++---
++
++DeepSeek-V4.1 adds an **Engram** memory to two of its layers: the preceding tokens are hashed
++into two large static FP8 tables, and the rows they select are gated into the hidden state. The
++tables are only ever looked up, never computed over, and for DeepSeek-V4.1-Flash they hold about
++189 GiB together, more than any other block of weights. Where they live decides how much memory
++is left for the KV cache, so SGLang lets you choose it with one argument, `--engram-config`.
++
++Every choice below returns the same rows; only memory and speed change.
++
++## Usage
++
++`--engram-config` takes a JSON object. Each key answers one question, and omitted keys keep their
++defaults:
++
++| Key | Question | Values |
++|---|---|---|
++| `placement` | Where do the rows live? | `gpu` (default): device memory. `cpu`: pinned host memory, which the GPU reads in place; the HBM goes to the KV cache. |
++| `replication` | How many copies are there? | `none` (default): one table, its rows split across the TP group. `per_node`: each node holds the whole table, mapped by all of its ranks. |
++| `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`. | `collective` (default): every rank looks up the rows it holds for all tokens, and a reduction assembles them. `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard, with no collective. |
++
++The resolved configuration is logged at startup as `DeepSeek-V4.1 Engram tables: ...`.
++
++```bash
++# Default: rows split across the TP group in GPU memory.
++sglang serve --model-path deepseek-ai/DeepSeek-V4.1-Flash --tp-size 4
++
++# Rows in host memory, one shard per rank: frees the HBM for the KV cache.
++sglang serve --model-path deepseek-ai/DeepSeek-V4.1-Flash --tp-size 4 \
++  --engram-config '{"placement": "cpu"}'
++
++# Rows in GPU memory, read from the owning GPU without a collective.
++sglang serve --model-path deepseek-ai/DeepSeek-V4.1-Flash --tp-size 8 --dp-size 8 \
++  --enable-dp-attention --engram-config '{"lookup": "peer_read"}'
++```
++
++## Choosing a configuration
++
++- **Small TP groups that are short of KV cache** (TP2, TP4, DP attention over 2 GPUs): use
++  `{"placement": "cpu"}`. On GPU, each rank would hold half or a quarter of the 189 GiB.
++- **Wide TP groups** (8 GPUs and more, including DP attention across nodes): the shard per GPU is
++  small, and `{"lookup": "peer_read"}` removes the collective that each Engram layer otherwise
++  runs per step, a cost that grows with the group size.
++- **Latency-bound serving with memory to spare**: the default keeps every lookup in device memory.
++
++## Requirements and limits
++
++- **`placement` `cpu`**: host RAM for the whole table across the node's ranks, and a longer load.
++  With `replication` `none`, each rank maps its shard with 2 MiB transparent huge pages and logs
++  the coverage it got; without them, lookups are several times slower.
++- **`replication` `per_node`**: one shared memory file per TP group, which the other ranks open
++  through `/proc`. The TP group must sit on one node (`--nnodes 1`) and the ranks must share a PID
++  namespace. This mapping usually gets no huge pages unless shmem transparent huge pages are on.
++- **`lookup` `peer_read`**: CUDA with peer access between the GPUs (POSIX handles within a node,
++  fabric handles across an NVLink domain). Each GPU holds `1 / tp_size` of the table. With TP1
++  there is no peer, and the setting has no effect.
++- `--engram-config` applies to DeepSeek-V4.1 only; a DeepSeek-V4 checkpoint without Engram layers
++  rejects it.
++
++## Deprecated environment variables
++
++Earlier releases chose the placement with environment variables. They still work when
++`--engram-config` is not given, with a deprecation warning that prints the equivalent JSON, and are
++ignored when it is:
++
++| Environment variables | `--engram-config` |
++|---|---|
++| `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` | `{"placement": "cpu"}` |
++| plus `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank` | `{"placement": "cpu"}` |
++| plus `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared` | `{"placement": "cpu", "replication": "per_node"}` |
++| `SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS=1` | `{"lookup": "peer_read"}` |
++
++`SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT` used to default to `shared`; a host table set by
++`SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` alone now gets one shard per rank, which is backed by
++huge pages.
+diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
+index d1f77ce1d034bc70f7fa99b467ed91cb0a4ca85d..7f1856434c286e5693159a187e06c7a54000597d 100644
+--- a/docs/docs/advanced_features/server_arguments.mdx
++++ b/docs/docs/advanced_features/server_arguments.mdx
+@@ -2450,6 +2450,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mode of offloading.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`cpu`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
++    </tr>
++        <tr>
++      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--engram-config`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where the DeepSeek-V4.1 Engram tables live, as a JSON object; omitted keys keep their defaults. `placement`: `gpu` (default) or `cpu` (pinned host memory, leaving the HBM to the KV cache). `replication`: `none` (default; one table split across the TP group) or `per_node` (each node holds the whole table; needs `cpu` and one node). `lookup`, with `replication` `none`: `collective` (default) or `peer_read` (read rows from the owning GPU's shard; needs `gpu` and CUDA). Replaces the deprecated `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE`, `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT` and `SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS`. See [Engram tables](./engram).</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON object</td>
+     </tr>
+   </tbody>
+ </table>
+diff --git a/python/sglang/srt/arg_groups/deepseek_v4_hook.py b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+index dff715e8ee23f2cb739f7dc16b2cb95a71cba76d..4294ed2203913cb7c7f6fdbf16e23f77c2c50f81 100644
+--- a/python/sglang/srt/arg_groups/deepseek_v4_hook.py
++++ b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+@@ -1,8 +1,16 @@
+ from __future__ import annotations
+ 
++import dataclasses
++import json
+ import logging
+ from typing import TYPE_CHECKING
+ 
++from sglang.srt.arg_groups.engram_config import (
++    EngramConfig,
++    EngramLookup,
++    EngramPlacement,
++    EngramReplication,
++)
+ from sglang.srt.arg_groups.model_override_base import (
+     attention_backends_of,
+     context_parallel_attn_dp_size,
+@@ -60,6 +68,63 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
+     return "flashmla_mega"
+ 
+ 
++_DEPRECATED_ENGRAM_ENVS = (
++    "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE",
++    "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT",
++    "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS",
++)
++
++
++def _engram_config_from_env(cfg) -> EngramConfig:
++    if (
++        envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
++        and cfg.tp_size > 1
++        and get_platform().is_cuda
++    ):
++        return EngramConfig(lookup=EngramLookup.PEER_READ)
++    if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
++        shared = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get() == "shared"
++        return EngramConfig(
++            placement=EngramPlacement.CPU,
++            replication=EngramReplication.PER_NODE
++            if shared
++            else EngramReplication.NONE,
++        )
++    return EngramConfig()
++
++
++def _resolve_engram_config(server_args: ServerArgs) -> None:
++    """The only producer of the engram_config the Engram layers read."""
++    cfg = resolving_view(server_args)
++    raw = cfg.engram_config
++    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
++        if raw is not None:
++            raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
++        return
++    legacy = [n for n in _DEPRECATED_ENGRAM_ENVS if getattr(envs, n).is_set()]
++    if raw is None:
++        config = _engram_config_from_env(cfg)
++        if legacy:
++            logger.warning(
++                "%s deprecated; use --engram-config '%s' instead.",
++                ", ".join(legacy),
++                json.dumps(dataclasses.asdict(config)),
++            )
++    else:
++        if legacy:
++            logger.warning("--engram-config is set; ignoring %s.", ", ".join(legacy))
++        config = EngramConfig.from_dict(raw)
++    if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
++        raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
++    # One mapping per TP group, which its ranks open through /proc.
++    if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
++        raise ValueError(
++            "--engram-config: replication 'per_node' needs the TP group on one node."
++        )
++    declare_resolution(server_args, "_resolve_engram_config", engram_config=config)
++    logger.info("DeepSeek-V4.1 Engram tables: %s", config)
++
++
+ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None:
+     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
+     cfg = resolving_view(server_args)
+@@ -81,6 +146,7 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
+     # its legacy slot.
+ 
+     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
++    _resolve_engram_config(server_args)
+ 
+     if cfg.dsv4_attn_backend == "auto":
+         declare_resolution(
+diff --git a/python/sglang/srt/arg_groups/engram_config.py b/python/sglang/srt/arg_groups/engram_config.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a18d3c961c780bf8973db9713e7f5950a121a88
+--- /dev/null
++++ b/python/sglang/srt/arg_groups/engram_config.py
+@@ -0,0 +1,60 @@
++"""Values of --engram-config; its help says what each one means. Stdlib only:
++server-argument resolution imports it without torch."""
++
++import dataclasses
++from typing import Any, Dict
++
++
++class EngramPlacement:
++    GPU = "gpu"
++    CPU = "cpu"
++    ALL = (GPU, CPU)
++
++
++class EngramReplication:
++    NONE = "none"
++    PER_NODE = "per_node"
++    ALL = (NONE, PER_NODE)
++
++
++class EngramLookup:
++    COLLECTIVE = "collective"
++    PEER_READ = "peer_read"
++    ALL = (COLLECTIVE, PEER_READ)
++
++
++def _choice(default: str, choices: tuple):
++    return dataclasses.field(default=default, metadata={"choices": choices})
++
++
++@dataclasses.dataclass(frozen=True)
++class EngramConfig:
++    placement: str = _choice(EngramPlacement.GPU, EngramPlacement.ALL)
++    replication: str = _choice(EngramReplication.NONE, EngramReplication.ALL)
++    lookup: str = _choice(EngramLookup.COLLECTIVE, EngramLookup.ALL)
++
++    @classmethod
++    def from_dict(cls, raw: Dict[str, Any]) -> "EngramConfig":
++        choices = {f.name: f.metadata["choices"] for f in dataclasses.fields(cls)}
++        invalid = [f"{k}={v!r}" for k, v in raw.items() if v not in choices.get(k, ())]
++        if invalid:
++            raise ValueError(
++                f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
++            )
++        config = cls(**raw)
++        if (
++            config.lookup == EngramLookup.PEER_READ
++            and config.placement != EngramPlacement.GPU
++        ):
++            raise ValueError(
++                "--engram-config: lookup 'peer_read' reads GPU shards; it needs "
++                "placement 'gpu'."
++            )
++        if (
++            config.replication == EngramReplication.PER_NODE
++            and config.placement != EngramPlacement.CPU
++        ):
++            raise ValueError(
++                "--engram-config: replication 'per_node' needs placement 'cpu'."
++            )
++        return config
+diff --git a/python/sglang/srt/arg_groups/field_order.py b/python/sglang/srt/arg_groups/field_order.py
+index e61963eea3a27711af6c104604f20a8c2e014d77..7faa47eba870dd0097fe864b6a90299cd9c172d9 100644
+--- a/python/sglang/srt/arg_groups/field_order.py
++++ b/python/sglang/srt/arg_groups/field_order.py
+@@ -552,5 +552,6 @@ POSITIONAL_FIELD_ORDER = (
+     "enable_return_aux_hidden_states",
+     "aux_hidden_state_capture",
+     "return_aux_hidden_state_layer_ids",
++    "engram_config",
+ )
+ # fmt: on
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index 6094fdd31fa1939c5aba4cef84a460cdbe0b2797..8f244146cf3ca30a43e8efb7aa1b9a1b29809637 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -3,7 +3,10 @@
+ from __future__ import annotations
+ 
+ import argparse
++import json
+ from typing import (
++    Any,
++    Dict,
+     List,
+     Literal,
+     Optional,
+@@ -1116,6 +1119,16 @@ class ExecOffload(msgspec.Struct):
+             "local storage (NVMe).",
+         ),
+     ] = None
++    engram_config: A[
++        Optional[Dict[str, Any]],
++        Arg(
++            help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
++            "'placement' gpu|cpu, 'replication' none|per_node, 'lookup' "
++            "collective|peer_read; an omitted key takes the first value. "
++            "See docs/advanced_features/engram.",
++            type_parser=json.loads,
++        ),
++    ] = None
+ 
+ 
+ class ExecDllm(msgspec.Struct):
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 10eee809c188062702bf4000c94521313e8b54a5..7094fd4634f1ec174d7deb5718a1ec73fb41f4b6 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1796,23 +1796,17 @@ class Envs:
+     SGLANG_DSV4_FP8_HCA_PERSIST = EnvBool(True)
+     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
+ 
+-    # DeepSeek-V4.1 engram host table: keep the tables in host memory (layout
+-    # below) and gather rows from the GPU instead of sharding them over HBM.
++    # Deprecated for --engram-config "placement". The deprecated engram variables
++    # are read only by _resolve_engram_config.
+     SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
+     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+-    # "shared" is one buffer for the whole TP group, mapped by every rank, with no
+-    # lookup all-reduce (the ranks must share a PID namespace); "per_rank" is one
+-    # anonymous mapping per rank holding only its rows, gathered with the
+-    # all-reduce, and the only layout that gets huge pages without shmem THP.
+-    SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
++    # Deprecated for --engram-config "replication".
++    SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("per_rank")
+     # Scheduler-side staging of shared host-table rows on GPUs without ATS
+     # (engram_staging.py); pays off for large prefill batches.
+     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+-    # Keep each rank's engram row shard in exportable device memory (CUDA VMM,
+-    # FABRIC handles across an NVLink domain) mapped by every rank of the TP group:
+-    # a rank reads its own tokens' rows from the owning shard, with no id gather
+-    # and no reduce-scatter. Takes precedence over the host table.
++    # Deprecated for --engram-config "lookup".
+     SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS = EnvBool(False)
+ 
+     # Kernels and indexer
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index 78fe483984944bb1fb77b5e34f793c77f19c79dc..1fee97e3d94720c95f59783643cf42a235aeb7a9 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -37,6 +37,12 @@ from sglang.kernels.ops.embeddings.engram_hash import (
+     engram_hash_ids_and_commit,
+ )
+ from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
++from sglang.srt.arg_groups.engram_config import (
++    EngramConfig,
++    EngramLookup,
++    EngramPlacement,
++    EngramReplication,
++)
+ from sglang.srt.distributed import tensor_model_parallel_all_reduce
+ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
+     find_loaded_library,
+@@ -64,7 +70,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
+ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+     get_tc_piecewise_forward_context,
+ )
+-from sglang.srt.runtime_context import get_model, get_parallel, get_serving
++from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_serving
+ from sglang.srt.utils import add_prefix, is_cuda, is_gfx95_supported, is_hip
+ from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
+ 
+@@ -682,23 +688,20 @@ def _registered_device_ptr(host_ptr: int) -> int:
+ 
+ 
+ class _HostTable:
+-    """Host-memory backing for one engram table ('shared' or 'per_rank' layout).
++    """Host-memory backing for one engram table: one shard per rank, or with
++    replication per_node one whole table shared by the TP group.
+ 
+     Lives for the whole process: the mapping, the memfd and the cudaHostRegister
+     pin are never released because the table is read by every forward.
+     """
+ 
+-    def __init__(self, layout: str, nbytes: int, name: str, group):
+-        if layout not in ("shared", "per_rank"):
+-            raise ValueError(
+-                f"Invalid SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT={layout!r}; expected "
+-                "'shared' or 'per_rank'"
+-            )
+-        self.layout = layout
++    def __init__(self, replication: str, nbytes: int, name: str, group):
++        self.replication = replication
+         self.nbytes = nbytes
+         self.group = group
+         self.dirty = False
+-        if layout == "shared":
++        per_node = replication == EngramReplication.PER_NODE
++        if per_node:
+             self.fd = self._open_shared_fd(nbytes, name)
+             self.mm = mmap.mmap(
+                 self.fd,
+@@ -717,12 +720,12 @@ class _HostTable:
+         # Advisory before the first touch: pages are allocated huge at fault time.
+         self.mm.madvise(mmap.MADV_HUGEPAGE)
+         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
+-        if layout == "per_rank":
++        if not per_node:
+             # Cached checkpoint pages, left by a previous server or by the loader,
+             # make the 512 MiB huge-page faults fall back, so empty them first.
+             _drop_page_cache_once("before pre-faulting the per-rank shard")
+             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+-        if layout == "shared":
++        if per_node:
+             # Every rank holds the fd before rank 0 continues; the /proc path only
+             # resolves while rank 0 keeps its descriptor.
+             group.barrier()
+@@ -774,10 +777,11 @@ class _HostTable:
+         if not self.dirty:
+             return
+         self.dirty = False
+-        if self.layout == "shared":
++        per_node = self.replication == EngramReplication.PER_NODE
++        if per_node:
+             self.group.barrier()
+         mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+-        if self.layout == "per_rank" and huge_kb < mapped_kb * 0.98:
++        if not per_node and huge_kb < mapped_kb * 0.98:
+             # The loader's own reads refilled the page cache; empty it again so the
+             # collapse can find contiguous memory.
+             drop_checkpoint_page_cache()
+@@ -785,12 +789,12 @@ class _HostTable:
+             mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+         pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
+         msg = (
+-            f"engram host table {label}: layout={self.layout}, "
++            f"engram host table {label}: replication={self.replication}, "
+             f"{mapped_kb / 2**10:.0f} MiB resident, {huge_kb / 2**10:.0f} MiB in huge pages "
+             f"({pct:.0f}%)"
+         )
+         if huge_kb == 0:
+-            knob = "shmem_enabled" if self.layout == "shared" else "enabled"
++            knob = "shmem_enabled" if per_node else "enabled"
+             logger.warning(
+                 "%s. No huge pages: expect ~10x slower lookups (one TLB miss per row); "
+                 "transparent_hugepage/%s is '%s'",
+@@ -802,14 +806,6 @@ class _HostTable:
+             logger.info(msg)
+ 
+ 
+-@functools.cache
+-def _warn_host_table_ignored() -> None:
+-    logger.warning(
+-        "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS takes precedence: the engram tables "
+-        "stay in device memory and SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE is ignored"
+-    )
+-
+-
+ class _PeerShards:
+     """One rank's engram row shard in exportable device memory (CUDA VMM), with
+     every TP peer's shard mapped into this process after `connect`.
+@@ -986,9 +982,9 @@ class EngramEmbedding(nn.Module):
+     """One layer's fp8 hash table with e8m0 block scales, dequantized on lookup.
+ 
+     Rows are sharded over the TP group in device memory, aligned to the hash
+-    columns where they divide evenly (`shard_range`); with
+-    SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE they live in host memory instead, as
+-    one shared copy or one shard per rank (see _HostTable). Loading is sharded
++    columns where they divide evenly (`shard_range`); --engram-config can read
++    the peers' shards in place or keep the rows in host memory instead, as one
++    shard per rank or one copy per node (see _HostTable). Loading is sharded
+     in every layout: a rank writes only its own row range.
+     """
+ 
+@@ -1011,19 +1007,15 @@ class EngramEmbedding(nn.Module):
+         self._sort_host_reads = False
+         self.staged_by_scheduler = False
+         self.peer: Optional[_PeerShards] = None
+-        if (
+-            envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
+-            and self.tp_size > 1
+-            and is_cuda()
+-        ):
+-            if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get() and tp_rank == 0:
+-                _warn_host_table_ignored()
++        # Resolved by server args (_resolve_engram_config); None before that.
++        config = get_exec().offload.engram_config or EngramConfig()
++        if config.lookup == EngramLookup.PEER_READ and self.tp_size > 1:
+             self.peer = _PeerShards(self.rows, dim, get_parallel().tp_group)
+             weight, scale = self.peer.views()
+             self.weight = nn.Parameter(weight, requires_grad=False)
+             self.scale = nn.Parameter(scale, requires_grad=False)
+-        elif envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
+-            self._init_host_table(num_embeddings, dim, layer_id)
++        elif config.placement == EngramPlacement.CPU:
++            self._init_host_table(num_embeddings, dim, layer_id, config.replication)
+         else:
+             self.weight = nn.Parameter(
+                 torch.empty(self.rows, dim, dtype=torch.float8_e4m3fn),
+@@ -1038,13 +1030,15 @@ class EngramEmbedding(nn.Module):
+         self.weight.weight_loader = self._load_rows
+         self.scale.weight_loader = self._load_rows
+ 
+-    def _init_host_table(self, num_embeddings: int, dim: int, layer_id: int):
+-        layout = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get()
+-        n = num_embeddings if layout == "shared" else self.rows
++    def _init_host_table(
++        self, num_embeddings: int, dim: int, layer_id: int, replication: str
++    ):
++        per_node = replication == EngramReplication.PER_NODE
++        n = num_embeddings if per_node else self.rows
+         w_bytes = n * dim
+         s_bytes = n * (dim // FP8_BLOCK_SIZE)
+         self.host_table = _HostTable(
+-            layout,
++            replication,
+             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
+             f"sglang_engram_{layer_id}",
+             get_parallel().tp_group,
+@@ -1060,7 +1054,10 @@ class EngramEmbedding(nn.Module):
+ 
+     @property
+     def _shared(self) -> bool:
+-        return self.host_table is not None and self.host_table.layout == "shared"
++        return (
++            self.host_table is not None
++            and self.host_table.replication == EngramReplication.PER_NODE
++        )
+ 
+     @property
+     def shared_host_table_without_ats(self) -> bool:
+diff --git a/python/sglang/test/dsv41_flash_common.py b/python/sglang/test/dsv41_flash_common.py
+index be9105cdc9beb4e630b706a604b1a68ce4b5c69f..06b908cf45d9bbcab977864f764e43a01f21203d 100644
+--- a/python/sglang/test/dsv41_flash_common.py
++++ b/python/sglang/test/dsv41_flash_common.py
+@@ -6,7 +6,7 @@ configurations partition independently across GB300 runners. All use default
+ decoder bounded replay and explicitly enabled breakable prefill graphs.
+ 
+ They run on two GB300 GPUs (TP2) with the engram tables in host memory
+-(SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE). The two engram tables are ~189 GiB in FP8
++(--engram-config '{"placement": "cpu"}'). The two engram tables are ~189 GiB in FP8
+ (2 x ~384M rows x 264 B), so at TP2 offloading them frees ~94 GiB per GPU and the
+ remaining weights (~143 GiB/GPU) leave room for KV cache, graphs and DSPARK.
+ """
+@@ -54,8 +54,6 @@ class DSV41FlashAccuracyMixin(GSM8KMixin):
+         "8192",
+     ]
+     parallel_args = []
+-    # Keep the engram tables in host memory so DSV4.1-Flash fits on two GB300s.
+-    server_env = {"SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1"}
+ 
+     @classmethod
+     def setUpClass(cls):
+@@ -84,10 +82,13 @@ class DSV41FlashAccuracyMixin(GSM8KMixin):
+                 "--tool-call-parser",
+                 "auto",
+                 "--disable-flashinfer-autotune",
++                # Keep the engram tables in host memory so DSV4.1-Flash fits on
++                # two GB300s.
++                "--engram-config",
++                '{"placement": "cpu"}',
+                 *cls.parallel_args,
+                 *cls.graph_args,
+             ],
+-            env=cls.server_env,
+         )
+         cls.addClassCleanup(kill_process_tree, cls.process.pid)
+ 
+diff --git a/test/registered/unit/models/test_deepseek_v4_amd_tp4.py b/test/registered/unit/models/test_deepseek_v4_amd_tp4.py
+index 7a8e56d1741772fd6a03dc9bf26967fe45030deb..2d32adc96bb6fadc5b938387f890388e10f438f6 100644
+--- a/test/registered/unit/models/test_deepseek_v4_amd_tp4.py
++++ b/test/registered/unit/models/test_deepseek_v4_amd_tp4.py
+@@ -388,10 +388,7 @@ def _engram_table(rows):
+         .flatten(1)
+         .to(torch.bfloat16)
+     )
+-    with (
+-        envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.override(False),
+-        torch.device("cuda"),
+-    ):
++    with torch.device("cuda"):
+         # One hash column per rank, so TP4 takes the column-aligned split.
+         bounds = tuple(rows * c // 4 for c in range(5))
+         embed = EngramEmbedding(rows, 128, layer_id=1, column_bounds=bounds)

@@ -1,0 +1,107 @@
+diff --git a/python/sglang/srt/arg_groups/deepseek_v4_hook.py b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+index c45db6d7793b1d6e48902a00f4fc8b7ac04b7d13..0fde62fd018135e9cd174cfc75a41a5ca43e6f2f 100644
+--- a/python/sglang/srt/arg_groups/deepseek_v4_hook.py
++++ b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+@@ -130,6 +130,11 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
+                 "--engram-config: placement 'cpu_private' supports neither DP nor CP "
+                 "attention."
+             )
++        if cfg.enable_nvidia_megakernel:
++            raise ValueError(
++                "--engram-config: placement 'cpu_private' does not run with "
++                "--enable-nvidia-megakernel, whose Engram lookup reads the table."
++            )
+     # One mapping per TP group, which its ranks open through /proc.
+     if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
+         raise ValueError(
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index 0518ec8db375023447f50a2a5e37e8d487c6913a..04fb728d0979bdc11cfc1b61768b15b60e2e79ae 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -1024,6 +1024,7 @@ class EngramEmbedding(nn.Module):
+         # EngramPrivateStager).
+         self.records: Optional[torch.Tensor] = None
+         self.private_records: Optional[torch.Tensor] = None
++        self.private_static: Optional[torch.Tensor] = None
+         # Resolved by server args (_resolve_engram_config); None before that.
+         config = get_exec().offload.engram_config or EngramConfig()
+         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+@@ -1110,12 +1111,15 @@ class EngramEmbedding(nn.Module):
+         """Rows [*hash_ids.shape, dim] from the staged records [>= T, layers,
+         cols_per_rank, record] of this rank's columns, summed over the TP shards.
+         ``staged`` is the scheduler's copy of an extend batch, else the records
+-        staged for this forward (the static buffer under a captured graph)."""
++        staged for this forward; a captured graph reads the static buffer, which
++        stage_forward fills before every replay."""
+         if staged is not None:
+             records, copied = staged
+             stream = torch.cuda.current_stream()
+             stream.wait_event(copied)
+             records.record_stream(stream)
++        elif hash_ids.is_cuda and torch.cuda.is_current_stream_capturing():
++            records = self.private_static
+         else:
+             records = self.private_records
+         num_tokens, columns = hash_ids.shape
+@@ -1485,6 +1489,15 @@ class Engram(nn.Module):
+         """The rows the scheduler staged for this batch, else the table lookup."""
+         staged = None if forward_batch is None else forward_batch.engram_staged_rows
+         if self.embed.private:
++            # The scheduler stages extend rows per batch, so only an eager forward
++            # or a breakable graph's eager segment can read them.
++            assert not (
++                hash_ids.is_cuda
++                and torch.cuda.is_current_stream_capturing()
++                and forward_batch is not None
++                and forward_batch.forward_mode.is_extend_without_speculative()
++                and not is_in_breakable_cuda_graph()
++            ), "cpu_private engram tables need the breakable (or no) prefill graph"
+             return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
+         if staged is not None:
+             return self.embed.dequant_staged(
+diff --git a/python/sglang/srt/layers/engram_staging.py b/python/sglang/srt/layers/engram_staging.py
+index f137cb16f9cf2dce4943ec24358154e54c9dc98f..6859b8715b5c7cade4e1705ff9e498fb1afd3397 100644
+--- a/python/sglang/srt/layers/engram_staging.py
++++ b/python/sglang/srt/layers/engram_staging.py
+@@ -72,6 +72,19 @@ class EngramRowStager:
+         )
+         embeds = [m.embed for m in engrams]
+         if embeds and all(e.private for e in embeds):
++            # The private lookup reads rows by token position, so no Engram layer may
++            # run on the decoder SWA replay tail's row subset.
++            body = getattr(model, "model", model)
++            late = getattr(body, "late_layer_start", None)
++            layers = [
++                i
++                for i, x in enumerate(body.layers)
++                if getattr(x, "engram", None) is not None
++            ]
++            assert late is None or max(layers) < late, (
++                f"cpu_private engram layers {layers} must precede the replay tail "
++                f"(layer {late}); disable decoder SWA bounded replay"
++            )
+             return EngramPrivateStager(hasher, embeds, device)
+         if not envs.SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING.get():
+             return None
+@@ -209,7 +222,7 @@ class EngramPrivateStager(EngramRowStager):
+         self._host = {"stage": None, "forward": None}
+         for x in embeds:
+             x.staged_by_scheduler = True
+-            x.private_records = self.static
++            x.private_records = x.private_static = self.static
+ 
+     def _shape(self, num_tokens: int) -> tuple[int, ...]:
+         return (num_tokens, len(self.embeds), self.cols, self.record)
+diff --git a/test/manual/layers/test_engram_private_gpu.py b/test/manual/layers/test_engram_private_gpu.py
+index b76b5fedaa538fe2e42bf2a2bdb0b3ce01b564fa..bcbab4362f8037f9ad1c69a00a19735f857e5170 100644
+--- a/test/manual/layers/test_engram_private_gpu.py
++++ b/test/manual/layers/test_engram_private_gpu.py
+@@ -93,7 +93,7 @@ class TestEngramPrivateGpu(CustomTestCase):
+             device=DEVICE,
+         )
+         for p in private:
+-            p.private_records = static
++            p.private_records = p.private_static = static
+         hash_ids = torch.zeros(
+             num_tokens, len(self.cpu.BOUNDS[0]) - 1, dtype=torch.int64, device=DEVICE
+         )
