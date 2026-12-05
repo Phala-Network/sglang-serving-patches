@@ -1,0 +1,1246 @@
+diff --git a/docker/phala/v1.0.0/dsv41-models/prepare_models.py b/docker/phala/v1.0.0/dsv41-models/prepare_models.py
+index 0b2da9614934f07716ef2a3b0f3c7d1b71b118bb..db71f0ccead0a9a95b6f62549202715463a9b2d1 100644
+--- a/docker/phala/v1.0.0/dsv41-models/prepare_models.py
++++ b/docker/phala/v1.0.0/dsv41-models/prepare_models.py
+@@ -5,10 +5,9 @@ import fcntl
+ import hashlib
+ import json
+ import os
+-from pathlib import Path
+ import shutil
+ import stat
+-
++from pathlib import Path
+ 
+ # Generated from `git ls-tree -r` at the two revisions in the lock after
+ # `git fsck --strict`. Rows are [payload bytes, SHA-256]. For LFS blobs the
+@@ -65,8 +64,11 @@ def hub_download(repo_id, revision, filename, destination):
+     from huggingface_hub import hf_hub_download
+ 
+     path = hf_hub_download(
+-        repo_id=repo_id, revision=revision, filename=filename,
+-        local_dir=destination, token=False,
++        repo_id=repo_id,
++        revision=revision,
++        filename=filename,
++        local_dir=destination,
++        token=False,
+     )
+     return Path(path)
+ 
+@@ -79,7 +81,11 @@ def check_entries(target, files, device):
+         directories.update(target / p for p in Path(name).parents)
+ 
+     for path, is_dir in contents(target, device):
+-        listed = path in directories if is_dir else path.relative_to(target).as_posix() in files
++        listed = (
++            path in directories
++            if is_dir
++            else path.relative_to(target).as_posix() in files
++        )
+         if not listed:
+             raise ValueError(f"unlisted model entry: {path}")
+     return directories
+@@ -138,10 +144,12 @@ def prepare(root, models, download=hub_download, *, verify_only=False):
+                 pass
+             shutil.rmtree(scratch)
+         scratch.mkdir(mode=0o700)
+-        os.environ.update(HF_HOME=str(scratch / "hub-home"),
+-                          HF_HUB_CACHE=str(scratch / "hub-cache"),
+-                          HF_XET_CACHE=str(scratch / "xet-cache"),
+-                          HF_ASSETS_CACHE=str(scratch / "assets-cache"))
++        os.environ.update(
++            HF_HOME=str(scratch / "hub-home"),
++            HF_HUB_CACHE=str(scratch / "hub-cache"),
++            HF_XET_CACHE=str(scratch / "xet-cache"),
++            HF_ASSETS_CACHE=str(scratch / "assets-cache"),
++        )
+         try:
+             pending = []
+             for name in names:
+@@ -165,7 +173,10 @@ def prepare(root, models, download=hub_download, *, verify_only=False):
+ if __name__ == "__main__":
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--model-dir", type=Path, required=True)
+-    parser.add_argument("--verify-only", action="store_true",
+-                        help="verify both published models on a read-only volume")
++    parser.add_argument(
++        "--verify-only",
++        action="store_true",
++        help="verify both published models on a read-only volume",
++    )
+     args = parser.parse_args()
+     prepare(args.model_dir, inventory(), verify_only=args.verify_only)
+diff --git a/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py b/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py
+index 6bc736a0d6e1853b3712c7bbe1015ec095be3f1d..d1aa1dd64940b93f5d121caf78c6f65e189de1b9 100644
+--- a/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py
++++ b/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py
+@@ -1,8 +1,8 @@
+ import hashlib
+ import os
+-from pathlib import Path
+ import tempfile
+ import unittest
++from pathlib import Path
+ from unittest.mock import patch
+ 
+ from prepare_models import inventory, prepare
+@@ -16,12 +16,20 @@ class PrepareModelsTest(unittest.TestCase):
+         env = patch.dict(os.environ)
+         env.start()
+         self.addCleanup(env.stop)
+-        self.files = {"base": {"processor/code.py": b"source", "weights": b"weights"},
+-                      "unc": {"adapter": b"adapter"}}
++        self.files = {
++            "base": {"processor/code.py": b"source", "weights": b"weights"},
++            "unc": {"adapter": b"adapter"},
++        }
+         self.models = {
+-            key: {"repo_id": key, "revision": key + "-revision", "files": {
+-                name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in files.items()
+-            }} for key, files in self.files.items()
++            key: {
++                "repo_id": key,
++                "revision": key + "-revision",
++                "files": {
++                    name: (len(data), hashlib.sha256(data).hexdigest())
++                    for name, data in files.items()
++                },
++            }
++            for key, files in self.files.items()
+         }
+         self.downloaded = []
+ 
+@@ -54,7 +62,9 @@ class PrepareModelsTest(unittest.TestCase):
+         self.downloaded.clear()
+         self.run_prepare()
+         self.assertEqual(self.downloaded, [("unc", "adapter")])
+-        self.assertEqual((self.root / "base/processor/code.py").stat().st_mode & 0o777, 0o444)
++        self.assertEqual(
++            (self.root / "base/processor/code.py").stat().st_mode & 0o777, 0o444
++        )
+         self.assertEqual((self.root / "unc").stat().st_mode & 0o777, 0o555)
+         self.assertEqual((self.root / "unc/adapter").read_bytes(), b"adapter")
+         self.downloaded.clear()
+diff --git a/docker/phala/v1.0.0/image.py b/docker/phala/v1.0.0/image.py
+index 32684cdbd6d44ead35e39ba5818786d2ddb025ae..845c8a30333d3d4a6ef7f79b43ded3d236fad218 100644
+--- a/docker/phala/v1.0.0/image.py
++++ b/docker/phala/v1.0.0/image.py
+@@ -4,10 +4,9 @@ import argparse
+ import hashlib
+ import json
+ import os
+-from pathlib import Path
+ import re
+ import subprocess
+-
++from pathlib import Path
+ 
+ UPSTREAM = "168f85b3a1d85935da845cef2dd7fdd777329db1"
+ BASE_DIGEST = "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475"
+@@ -20,7 +19,10 @@ ROOT = "/sgl-workspace/sglang"
+ BUILD_FILES = {
+     ".github/workflows/phala-source-check.yml",
+     *(f"{RECIPE}/{p}" for p in ("image.py", "qualify.sh", "review.sh", "promote.py")),
+-    *(f"{HELPER}/{p}" for p in ("models.lock.json", "prepare_models.py", "test_prepare_models.py")),
++    *(
++        f"{HELPER}/{p}"
++        for p in ("models.lock.json", "prepare_models.py", "test_prepare_models.py")
++    ),
+ }
+ 
+ 
+@@ -40,19 +42,37 @@ def labels(revision):
+ 
+ def sources(revision):
+     git("merge-base", "--is-ancestor", UPSTREAM, revision)
+-    diff = git("diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames",
+-               "--raw", "--no-abbrev", "-z", UPSTREAM, revision)
++    diff = git(
++        "diff",
++        "--no-ext-diff",
++        "--ignore-submodules=none",
++        "--no-renames",
++        "--raw",
++        "--no-abbrev",
++        "-z",
++        UPSTREAM,
++        revision,
++    )
+     fields = diff.decode().split("\0")[:-1]
+     files = {}
+     caches = set()
+     for change, path in zip(fields[::2], fields[1::2], strict=True):
+-        if path in BUILD_FILES or path.startswith(("test/", "docs/")) or path == "README.md":
++        if (
++            path in BUILD_FILES
++            or path.startswith(("test/", "docs/"))
++            or path == "README.md"
++        ):
+             continue
+         old_mode, mode, _, blob, status = change.removeprefix(":").split()
+-        if not (re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
+-                and status in {"A", "M"} and mode == "100644"
+-                and old_mode in {"000000", "100644"}):
+-            raise ValueError(f"Uncovered runtime/build diff {change} {path}. Extend the recipe first.")
++        if not (
++            re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
++            and status in {"A", "M"}
++            and mode == "100644"
++            and old_mode in {"000000", "100644"}
++        ):
++            raise ValueError(
++                f"Uncovered runtime/build diff {change} {path}. Extend the recipe first."
++            )
+         target = f"{ROOT}/{path}"
+         files[target] = git("cat-file", "blob", blob)
+         caches.add(target.rsplit("/", 1)[0] + "/__pycache__")
+@@ -78,7 +98,9 @@ def context(revision, directory, files, caches):
+ 
+ 
+ def verify(revision, image, files):
+-    base, result = json.loads(subprocess.check_output(["docker", "image", "inspect", BASE, image]))
++    base, result = json.loads(
++        subprocess.check_output(["docker", "image", "inspect", BASE, image])
++    )
+     # Docker's image ID is the config digest on the classic store and the
+     # manifest digest on the containerd store. Both identify this vendor image.
+     assert base["Id"] in (BASE_CONFIG, BASE_DIGEST)
+@@ -88,15 +110,48 @@ def verify(revision, image, files):
+     assert "CUDA_VERSION=13.0.3" in base["Config"]["Env"]
+     expected = base["Config"]
+     expected["Labels"].update(labels(revision))
+-    assert result["Config"] == expected and (result["Os"], result["Architecture"]) == ("linux", "amd64")
++    assert result["Config"] == expected and (result["Os"], result["Architecture"]) == (
++        "linux",
++        "amd64",
++    )
+     layers = base["RootFS"]["Layers"]
+-    assert result["RootFS"]["Layers"][:len(layers)] == layers
+-    sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {target}\n" for target, data in sorted(files.items()))
+-    subprocess.run(["docker", "run", "--rm", "-i", "--pull=never", "--network=none", "--entrypoint",
+-                    "sha256sum", image, "--strict", "-c", "-"], text=True, input=sums, check=True)
+-    print(json.dumps({"vendor_manifest": BASE_DIGEST, "vendor_config": BASE_CONFIG,
+-                      "upstream_commit": UPSTREAM, "local_image_id": result["Id"], "labels": result["Config"]["Labels"],
+-                      "verified_installed_files": sorted(files)}, indent=2))
++    assert result["RootFS"]["Layers"][: len(layers)] == layers
++    sums = "".join(
++        f"{hashlib.sha256(data).hexdigest()}  {target}\n"
++        for target, data in sorted(files.items())
++    )
++    subprocess.run(
++        [
++            "docker",
++            "run",
++            "--rm",
++            "-i",
++            "--pull=never",
++            "--network=none",
++            "--entrypoint",
++            "sha256sum",
++            image,
++            "--strict",
++            "-c",
++            "-",
++        ],
++        text=True,
++        input=sums,
++        check=True,
++    )
++    print(
++        json.dumps(
++            {
++                "vendor_manifest": BASE_DIGEST,
++                "vendor_config": BASE_CONFIG,
++                "upstream_commit": UPSTREAM,
++                "local_image_id": result["Id"],
++                "labels": result["Config"]["Labels"],
++                "verified_installed_files": sorted(files),
++            },
++            indent=2,
++        )
++    )
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/docker/phala/v1.0.0/promote.py b/docker/phala/v1.0.0/promote.py
+index 257515537d22aa6ed46bf4a16bc63e0ff0a0401b..ef90bb5572b00013f1d25cce4086d36f1d51db68 100644
+--- a/docker/phala/v1.0.0/promote.py
++++ b/docker/phala/v1.0.0/promote.py
+@@ -11,20 +11,32 @@ from urllib.request import Request, urlopen
+ 
+ from image import TAG
+ 
+-
+ repo = "phala-network/sglang"
+ registry = "https://ghcr.io"
+ digest = sys.argv[1]
+-if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or os.environ["GITHUB_REF"] != f"refs/tags/{TAG}":
++if (
++    not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
++    or os.environ["GITHUB_REF"] != f"refs/tags/{TAG}"
++):
+     raise ValueError("Expected the release tag and a full manifest digest")
+ auth = f"{os.environ['GITHUB_ACTOR']}:{os.environ['GH_TOKEN']}".encode()
+-request = Request(f"{registry}/token?service=ghcr.io&scope=repository:{repo}:pull,push",
+-                  headers={"Authorization": "Basic " + base64.b64encode(auth).decode()})
++request = Request(
++    f"{registry}/token?service=ghcr.io&scope=repository:{repo}:pull,push",
++    headers={"Authorization": "Basic " + base64.b64encode(auth).decode()},
++)
+ with urlopen(request, timeout=30) as response:
+     token = json.load(response)["token"]
+-headers = {"Authorization": f"Bearer {token}", "Accept": ", ".join((
+-    "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
+-    "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"))}
++headers = {
++    "Authorization": f"Bearer {token}",
++    "Accept": ", ".join(
++        (
++            "application/vnd.oci.image.manifest.v1+json",
++            "application/vnd.docker.distribution.manifest.v2+json",
++            "application/vnd.oci.image.index.v1+json",
++            "application/vnd.docker.distribution.manifest.list.v2+json",
++        )
++    ),
++}
+ url = f"{registry}/v2/{repo}/manifests/"
+ 
+ 
+@@ -38,18 +50,32 @@ def manifest(ref):
+ 
+ 
+ observed, data, media_type = manifest(digest)
+-if observed != digest or media_type not in ("application/vnd.oci.image.manifest.v1+json",
+-                                           "application/vnd.docker.distribution.manifest.v2+json"):
++if observed != digest or media_type not in (
++    "application/vnd.oci.image.manifest.v1+json",
++    "application/vnd.docker.distribution.manifest.v2+json",
++):
+     raise ValueError("Expected the verified single-platform manifest")
+ try:
+     existing = manifest(TAG)[0]
+ except HTTPError as err:
+-    if err.code != 404 or not any(e["code"] == "MANIFEST_UNKNOWN" for e in json.load(err)["errors"]):
++    if err.code != 404 or not any(
++        e["code"] == "MANIFEST_UNKNOWN" for e in json.load(err)["errors"]
++    ):
+         raise
+-    request = Request(url + TAG, data=data, method="PUT", headers={**headers, "Content-Type": media_type})
++    request = Request(
++        url + TAG,
++        data=data,
++        method="PUT",
++        headers={**headers, "Content-Type": media_type},
++    )
+     with urlopen(request, timeout=30) as response:
+-        if response.status != 201 or response.headers["Docker-Content-Digest"] != digest:
+-            raise ValueError("GHCR did not confirm publication of the verified manifest")
++        if (
++            response.status != 201
++            or response.headers["Docker-Content-Digest"] != digest
++        ):
++            raise ValueError(
++                "GHCR did not confirm publication of the verified manifest"
++            )
+ else:
+     if existing != digest:
+         raise ValueError(f"Refusing to replace {TAG}@{existing} with {digest}")
+diff --git a/docker/phala/v1.0.0/qualify.sh b/docker/phala/v1.0.0/qualify.sh
+index 3562c40c238a78d355c379ceb846ac4d71524629..0a8c9ef013978baacd79df88e6aeeb88bd2d4dc3 100644
+--- a/docker/phala/v1.0.0/qualify.sh
++++ b/docker/phala/v1.0.0/qualify.sh
+@@ -1,7 +1,5 @@
+-#!/usr/bin/env bash
+-# Run from a committed checkout with Docker on Linux/amd64. An already pulled
+-# official base is sufficient for the local build. Release CI supplies the
+-# digest reference of the image built by the same Git-object context recipe.
++# Run `bash docker/phala/v1.0.0/qualify.sh` from a committed Linux/amd64 checkout.
++# Release CI supplies the already published manifest digest as its single argument.
+ set -euo pipefail
+ recipe=docker/phala/v1.0.0
+ rev=$(git rev-parse 'HEAD^{commit}')
+@@ -88,7 +86,11 @@ tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.js
+ mkdir -p "$(dirname "$tokenizer")"
+ curl --fail --silent --show-error --location "https://huggingface.co/$model/resolve/$tokenizer_rev/tokenizer.json" -o "$tokenizer"
+ printf '%s  %s\n' c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b "$tokenizer" | sha256sum --check --status
++# The vendor image ships the NVIDIA user-space driver. CPU runners have no
++# host driver mount, but loading the extension still resolves libcuda.so.1.
++vendor_ld_path=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$base" | sed -n 's/^LD_LIBRARY_PATH=//p')
+ tests=("${run[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixtures/hub:ro"
++       -e "LD_LIBRARY_PATH=/usr/local/cuda/compat${vendor_ld_path:+:$vendor_ld_path}"
+        -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
+ "${tests[@]}" "${cpu_files[@]}" \
+   entrypoints/test_ready.py::TestHealthProbeCleanup \
+diff --git a/docker/phala/v1.0.0/review.sh b/docker/phala/v1.0.0/review.sh
+index 947e3978789d885efb4378bf65951985e0484cd8..7c598955c1776eff9de897203757af826fa7388d 100644
+--- a/docker/phala/v1.0.0/review.sh
++++ b/docker/phala/v1.0.0/review.sh
+@@ -1,4 +1,4 @@
+-#!/usr/bin/env bash
++# Invoked with Bash by the tag workflow.
+ set -euo pipefail
+ maintenance=codex/sglang-v1.0.0-maintenance
+ [[ $(git rev-parse 'HEAD^{commit}') == "$GITHUB_SHA" ]]
+diff --git a/python/sglang/kernels/ops/embeddings/engram_gather.py b/python/sglang/kernels/ops/embeddings/engram_gather.py
+index 716ecd9adf0ff292827914483d1516e98cce53cb..4230ef0bfbeb3a9a305ac3de57139854991bf579 100644
+--- a/python/sglang/kernels/ops/embeddings/engram_gather.py
++++ b/python/sglang/kernels/ops/embeddings/engram_gather.py
+@@ -232,9 +232,21 @@ def engram_dequant_private(records, layer, col_lo, out, block_size, mxfp4):
+     if n:
+         rows = _gather_rows_per_program()
+         _engram_private_kernel[(triton.cdiv(n, rows),)](
+-            records, out, capacity, n, layer, col_lo,
+-            COLS=columns, LOCAL=local, LAYERS=layers, RECORD=record,
+-            DIM=dim, BLK=block_size, MXFP4=mxfp4, ROWS=rows, E8M0_ZERO=_E8M0_ZERO,
++            records,
++            out,
++            capacity,
++            n,
++            layer,
++            col_lo,
++            COLS=columns,
++            LOCAL=local,
++            LAYERS=layers,
++            RECORD=record,
++            DIM=dim,
++            BLK=block_size,
++            MXFP4=mxfp4,
++            ROWS=rows,
++            E8M0_ZERO=_E8M0_ZERO,
+         )
+ 
+ 
+diff --git a/python/sglang/srt/arg_groups/deepseek_v4_hook.py b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+index 901bb97b025ff40d5ad5428db0740fd87f55957f..0ae4f7ec77a1ae6ab21a7de66643f8909a6a11ee 100644
+--- a/python/sglang/srt/arg_groups/deepseek_v4_hook.py
++++ b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+@@ -246,7 +246,9 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
+     """Validate DeepSeek V4 context-parallel configuration."""
+     cfg = resolving_view(server_args)
+     if cfg.enable_cp_decode_attn_tp and _lora_requested(cfg):
+-        raise ValueError("DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet.")
++        raise ValueError(
++            "DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet."
++        )
+     if not cfg.enable_prefill_cp:
+         return
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index b2c5a46b4bbd1bd17390efdb119f038706d86f83..4b6eeecf40aa03e4ba36bd2592ee79b229d57e72 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -900,7 +900,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                 reasoning_parser is not None
+                 and not request.reasoning_exclude
+                 and wire.ends_reasoning(
+-                    index, reasoning_parser.detector, reasoning_text, finishing=finishing
++                    index,
++                    reasoning_parser.detector,
++                    reasoning_text,
++                    finishing=finishing,
+                 )
+             ):
+                 yield build_sse_content(
+diff --git a/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py b/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
+index 6d84fd9dcc9e7ab7f9e8e31eda6fe205f9b69a9a..fb6cefdc2cf17f086453a19c349be1b17453f25d 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
++++ b/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
+@@ -253,7 +253,9 @@ class DeepSeekRecipeChatEncodingAdapter:
+             index=index,
+             usage=usage,
+             logprobs=(
+-                None if request.reasoning_exclude and delta.reasoning else choice_logprobs
++                None
++                if request.reasoning_exclude and delta.reasoning
++                else choice_logprobs
+             ),
+             reasoning="" if request.reasoning_exclude else delta.reasoning,
+             content=delta.content,
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index 06664895e4927faf5edad7b47226d1d300389f82..43e5565cffff33ba116574e9329b8a4725f8284c 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -347,7 +347,11 @@ class EngramHasher(nn.Module):
+         )
+ 
+     def forward(
+-        self, input_ids: torch.Tensor, forward_batch: ForwardBatch, *, commit: bool = True
++        self,
++        input_ids: torch.Tensor,
++        forward_batch: ForwardBatch,
++        *,
++        commit: bool = True,
+     ) -> torch.Tensor:
+         """Use commit=False to peek at a batch's rows before the forward updates history."""
+         assert self.history is not None, "EngramHasher.init_history was not called"
+@@ -1383,7 +1387,9 @@ class EngramEmbedding(nn.Module):
+         self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+ 
+     def _init_private_table(self, layer_id: int, tp_rank: int):
+-        assert self._cols_per_rank is not None and self.lookup == EngramLookup.ALL_REDUCE
++        assert (
++            self._cols_per_rank is not None and self.lookup == EngramLookup.ALL_REDUCE
++        )
+         self.col_lo = tp_rank * self._cols_per_rank
+         record = self.row_bytes + self.dim // FP8_BLOCK_SIZE
+         size = self.rows * record
+@@ -1870,7 +1876,9 @@ class Engram(nn.Module):
+                 and torch.cuda.is_current_stream_capturing()
+                 and not is_in_breakable_cuda_graph()
+             ):
+-                raise RuntimeError("cpu_private Engram needs eager or breakable prefill")
++                raise RuntimeError(
++                    "cpu_private Engram needs eager or breakable prefill"
++                )
+             return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
+         if staged is not None:
+             return self.embed.dequant_staged(
+diff --git a/python/sglang/srt/layers/engram_staging.py b/python/sglang/srt/layers/engram_staging.py
+index 57030544df65068796883b953aa4d1b89da6d3ef..075cfcdf98c7256efa40bb89b450fa67c23c9a7d 100644
+--- a/python/sglang/srt/layers/engram_staging.py
++++ b/python/sglang/srt/layers/engram_staging.py
+@@ -81,12 +81,17 @@ class EngramRowStager:
+             body = getattr(model, "model", model)
+             late = getattr(body, "late_layer_start", None)
+             if late is not None and any(
+-                getattr(layer, "engram", None) is not None for layer in body.layers[late:]
++                getattr(layer, "engram", None) is not None
++                for layer in body.layers[late:]
+             ):
+-                raise ValueError("cpu_private Engram layers must precede the decoder SWA replay tail")
++                raise ValueError(
++                    "cpu_private Engram layers must precede the decoder SWA replay tail"
++                )
+             # Positional lookup requires the same ordering as the model's hash output.
+             if [m.layer_hash_index for m in engrams] != list(range(len(engrams))):
+-                raise ValueError("cpu_private needs all Engram layers on the same pipeline stage")
++                raise ValueError(
++                    "cpu_private needs all Engram layers on the same pipeline stage"
++                )
+             graph_bs = get_exec().graph.cuda_graph_config.decode.bs or [1]
+             capacity = max(graph_bs) * (max_speculative_num_draft_tokens() or 1)
+             return EngramPrivateStager(hasher, embeds, device, capacity)
+@@ -197,13 +202,17 @@ class EngramPrivateStager(EngramRowStager):
+             == (self.col_lo, self.cols, self.record)
+             for e in embeds
+         )
+-        starts = torch.tensor([e.row_start for e in embeds], device="cpu").view(1, -1, 1)
++        starts = torch.tensor([e.row_start for e in embeds], device="cpu").view(
++            1, -1, 1
++        )
+         self.row_starts = {"cpu": starts, device.type: starts.to(device)}
+         self.threads = envs.SGLANG_ENGRAM_PRIVATE_GATHER_THREADS.get()
+         self.inline_tokens = envs.SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS.get()
+         self.pool = ThreadPoolExecutor(self.threads)
+         self.copy_stream = torch.cuda.Stream(device)
+-        self.static = torch.zeros(self._shape(capacity), dtype=torch.uint8, device=device)
++        self.static = torch.zeros(
++            self._shape(capacity), dtype=torch.uint8, device=device
++        )
+         # Keep host buffers pageable on confidential GPUs. The scheduler and
+         # forward own separate buffers. Fence each H2D before reusing its source.
+         self._host = {}
+@@ -229,7 +238,9 @@ class EngramPrivateStager(EngramRowStager):
+                 (hi - lo) * self.cols, self.record, dtype=torch.uint8, device="cpu"
+             )
+             for layer, e in enumerate(self.embeds):
+-                torch.index_select(e.records, 0, local[lo:hi, layer].reshape(-1), out=tmp)
++                torch.index_select(
++                    e.records, 0, local[lo:hi, layer].reshape(-1), out=tmp
++                )
+                 out[lo:hi, layer].copy_(tmp.view(hi - lo, self.cols, self.record))
+ 
+         starts = range(0, n, step)
+diff --git a/python/sglang/srt/lora/backend/base_backend.py b/python/sglang/srt/lora/backend/base_backend.py
+index 1438ad5b44743ef4bd99e6ac60826a707d4f9272..db8218939bdc13c6d9ecca40dd0e056a476537ee 100644
+--- a/python/sglang/srt/lora/backend/base_backend.py
++++ b/python/sglang/srt/lora/backend/base_backend.py
+@@ -195,7 +195,9 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
+         base_output: torch.Tensor,
+     ) -> torch.Tensor:
+         """Add B[adapter, group] @ A[adapter] @ x[token, group] to base_output."""
+-        raise NotImplementedError("Grouped LoRA projections require --lora-backend triton")
++        raise NotImplementedError(
++            "Grouped LoRA projections require --lora-backend triton"
++        )
+ 
+     def run_qkv_lora(
+         self,
+diff --git a/python/sglang/srt/lora/utils.py b/python/sglang/srt/lora/utils.py
+index 3c677fc822cf539089abc6beac9ca03cce478146..bf58174689db63f40c06149b9f85b0858c8b2642 100644
+--- a/python/sglang/srt/lora/utils.py
++++ b/python/sglang/srt/lora/utils.py
+@@ -521,7 +521,9 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
+             leaf_name = parts[-1]
+             parent_qualified_name = ".".join(parts[-2:])
+             if parent_qualified_name in (
+-                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES | {"self_attn.wq_b"}
++                DSA_INDEXER_LORA_NAMES
++                | PRESERVED_LORA_TARGET_NAMES
++                | {"self_attn.wq_b"}
+             ):
+                 raw_names.add(parent_qualified_name)
+             elif leaf_name in dsa_indexer_leaf_names:
+diff --git a/python/sglang/srt/multimodal/multimodal_processor_mixin.py b/python/sglang/srt/multimodal/multimodal_processor_mixin.py
+index ec3197d86cc6b4ae60b40b46b9746ea52ac3f9e6..ccfd18fd50c338f5f40dd903daf72cb342e99d17 100644
+--- a/python/sglang/srt/multimodal/multimodal_processor_mixin.py
++++ b/python/sglang/srt/multimodal/multimodal_processor_mixin.py
+@@ -243,7 +243,9 @@ class MultimodalProcessorMixin:
+             cause = type(e).__name__
+             if isinstance(e, requests.HTTPError) and e.response is not None:
+                 cause += f", status={e.response.status_code}"
+-            raise ValueError(f"Could not load client {modality.name.lower()} ({cause})") from None
++            raise ValueError(
++                f"Could not load client {modality.name.lower()} ({cause})"
++            ) from None
+         except Exception as e:
+             # Keep the failing loader's stack and OS error number for operators,
+             # without logging the input filename or exception arguments.
+diff --git a/test/manual/layers/test_engram_private_gpu.py b/test/manual/layers/test_engram_private_gpu.py
+index 07a7f3926abf78f592c231d7c75968f60ef5271c..77046d8f8e5d931f42d12f58757911379381131f 100644
+--- a/test/manual/layers/test_engram_private_gpu.py
++++ b/test/manual/layers/test_engram_private_gpu.py
+@@ -1,6 +1,6 @@
+ """Check TD-private Engram against full device tables on a real TP2 process group.
+ 
+-    torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
++torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
+ """
+ 
+ import os
+@@ -38,17 +38,25 @@ def validate(mxfp4, device):
+         weight, scale = tables[i]
+         out = embeds[i].new_rows(ids)
+         engram_gather(
+-            weight.data_ptr(), scale.data_ptr(), ids.contiguous().view(-1),
+-            out.view(-1, LAYOUT.head_dim), LAYOUT.head_dim, FP8_BLOCK_SIZE,
+-            row_hi=weight.shape[0], mxfp4=mxfp4,
++            weight.data_ptr(),
++            scale.data_ptr(),
++            ids.contiguous().view(-1),
++            out.view(-1, LAYOUT.head_dim),
++            LAYOUT.head_dim,
++            FP8_BLOCK_SIZE,
++            row_hi=weight.shape[0],
++            mxfp4=mxfp4,
+         )
+         return out
+ 
+     # Host-known extend records and their event cross the scheduler/forward streams.
+     tokens = [2, 5, 7, 3]
+     extend = SimpleNamespace(
+-        forward_mode=ForwardMode.EXTEND, reqs=[SimpleNamespace(full_untruncated_fill_ids=tokens)],
+-        prefix_lens=[0], extend_lens=[len(tokens)], encoder_swa_reset=None,
++        forward_mode=ForwardMode.EXTEND,
++        reqs=[SimpleNamespace(full_untruncated_fill_ids=tokens)],
++        prefix_lens=[0],
++        extend_lens=[len(tokens)],
++        encoder_swa_reset=None,
+     )
+     staged = stager.stage(extend)
+     windows = stager._windows(extend)
+@@ -56,8 +64,8 @@ def validate(mxfp4, device):
+     for i, e in enumerate(embeds):
+         padded_ids = torch.zeros(7, ids.shape[-1], dtype=ids.dtype, device=device)
+         result = e.private_lookup(padded_ids, i, staged)
+-        assert torch.equal(result[:len(tokens)], reference(i, ids[:, i].to(device)))
+-        assert not result[len(tokens):].any()
++        assert torch.equal(result[: len(tokens)], reference(i, ids[:, i].to(device)))
++        assert not result[len(tokens) :].any()
+ 
+     # DSPARK gamma=5 verifies six tokens per request, including the bonus token.
+     for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.TARGET_VERIFY, 6)):
+@@ -79,9 +87,12 @@ def validate(mxfp4, device):
+             n = bs * width
+             inp = (torch.arange(n, device=device) + 1 + step * 3) % 16
+             batch = SimpleNamespace(
+-                input_ids=inp, req_pool_indices=torch.arange(bs, device=device),
++                input_ids=inp,
++                req_pool_indices=torch.arange(bs, device=device),
+                 positions=torch.arange(n, device=device) % width + 7,
+-                forward_mode=mode, engram_staged_rows=None, ragged_verify_layout=None,
++                forward_mode=mode,
++                engram_staged_rows=None,
++                ragged_verify_layout=None,
+                 out_cache_loc=torch.arange(1, n + 1, device=device),
+                 spec_info=SimpleNamespace(draft_token_num=width),
+             )
+@@ -91,7 +102,11 @@ def validate(mxfp4, device):
+             expected_ids = hasher(inp, batch)
+             graph.replay()
+             for i, rows in enumerate(output):
+-                assert torch.equal(rows[:n], reference(i, expected_ids[:, i])), (mode, bs, i)
++                assert torch.equal(rows[:n], reference(i, expected_ids[:, i])), (
++                    mode,
++                    bs,
++                    i,
++                )
+     stager.pool.shutdown()
+ 
+ 
+@@ -109,7 +124,9 @@ def main():
+             validate(mxfp4, device)
+         torch.cuda.synchronize(device)
+         if rank == 0:
+-            print("TP2 cpu_private Engram passed FP8 and MXFP4 eager and CUDA graph comparisons")
++            print(
++                "TP2 cpu_private Engram passed FP8 and MXFP4 eager and CUDA graph comparisons"
++            )
+     finally:
+         destroy_model_parallel()
+         destroy_distributed_environment()
+diff --git a/test/registered/unit/entrypoints/openai/test_protocol.py b/test/registered/unit/entrypoints/openai/test_protocol.py
+index 14f049d9d3e1aef54e6734874753a0a97640f218..95c57310aa4b28fa0880cddeb5b7e8516ae74016 100644
+--- a/test/registered/unit/entrypoints/openai/test_protocol.py
++++ b/test/registered/unit/entrypoints/openai/test_protocol.py
+@@ -269,15 +269,25 @@ class TestChatCompletionRequest(CustomTestCase):
+             ({"include_reasoning": False}, True, None),
+             ({"include_reasoning": True}, False, True),
+             ({"reasoning": {"exclude": True}}, True, None),
+-            ({"include_reasoning": False, "reasoning": {"exclude": False}}, False, None),
+-            ({"include_reasoning": True, "reasoning": {"enabled": False}}, False, False),
++            (
++                {"include_reasoning": False, "reasoning": {"exclude": False}},
++                False,
++                None,
++            ),
++            (
++                {"include_reasoning": True, "reasoning": {"enabled": False}},
++                False,
++                False,
++            ),
+             ({"include_reasoning": True, "reasoning_effort": "none"}, False, False),
+         )
+         for fields, hidden, thinking in cases:
+             with self.subTest(fields=fields):
+                 request = ChatCompletionRequest(messages=messages, **fields)
+                 self.assertIs(request.reasoning_exclude, hidden)
+-                self.assertIs((request.chat_template_kwargs or {}).get("thinking"), thinking)
++                self.assertIs(
++                    (request.chat_template_kwargs or {}).get("thinking"), thinking
++                )
+                 self.assertNotIn("reasoning_exclude", request.model_dump())
+         for fields in (
+             {"include_reasoning": "false", "reasoning": {"exclude": True}},
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+index c8deecf2c241ae2c2240afd4f60cb8bf11737697..18781fdf261cf3591e0f988ac64d5e0627f48332 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+@@ -192,7 +192,9 @@ class TestHandlerRequestSemantics(CustomTestCase):
+     def test_hidden_reasoning_preserves_answer_and_usage(self):
+         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+ 
+-        chat = _serving(self, self.tokenizer, default_chat_template_kwargs={"thinking": True})
++        chat = _serving(
++            self, self.tokenizer, default_chat_template_kwargs={"thinking": True}
++        )
+         base = "deepseek/deepseek-v4.1-flash-1017"
+         messages = [{"role": "user", "content": "hi"}]
+         raw = "private plan</think>Hello"
+@@ -201,8 +203,11 @@ class TestHandlerRequestSemantics(CustomTestCase):
+         ids = self.tokenizer.encode(raw, add_special_tokens=False) + [eos]
+         finish = {"type": "stop", "matched": eos}
+         meta = dict(
+-            id="chat", prompt_tokens=4, reasoning_tokens=len(reasoning_ids),
+-            completion_tokens=len(ids), finish_reason=finish,
++            id="chat",
++            prompt_tokens=4,
++            reasoning_tokens=len(reasoning_ids),
++            completion_tokens=len(ids),
++            finish_reason=finish,
+         )
+         result = {"text": raw, "output_ids": ids, "meta_info": meta}
+ 
+@@ -219,20 +224,36 @@ class TestHandlerRequestSemantics(CustomTestCase):
+                     },
+                 }
+                 async for chunk in chat._generate_stream_content(
+-                    content=event, index=0, request=request, created=0,
+-                    stream_offsets={}, reasoning_parser_dict={}, parser_dict=parsers,
+-                    has_tool_calls={}, choice_logprobs=None, finish_reason_type=end,
+-                    continuous_usage_stats=True, prompt_tokens={}, reasoning_tokens={},
++                    content=event,
++                    index=0,
++                    request=request,
++                    created=0,
++                    stream_offsets={},
++                    reasoning_parser_dict={},
++                    parser_dict=parsers,
++                    has_tool_calls={},
++                    choice_logprobs=None,
++                    finish_reason_type=end,
++                    continuous_usage_stats=True,
++                    prompt_tokens={},
++                    reasoning_tokens={},
+                     completion_tokens={},
+                 ):
+                     frames.append(json.loads(chunk.removeprefix("data: ")))
+             return frames
+ 
+         for model in (base, base + ":unc"):
+-            for fields in ({"include_reasoning": False}, {"reasoning": {"exclude": True}}):
++            for fields in (
++                {"include_reasoning": False},
++                {"reasoning": {"exclude": True}},
++            ):
+                 with self.subTest(model=model, fields=fields):
+-                    request = ChatCompletionRequest(model=model, messages=messages, **fields)
+-                    self.assertTrue(chat._process_messages(request, False).require_reasoning)
++                    request = ChatCompletionRequest(
++                        model=model, messages=messages, **fields
++                    )
++                    self.assertTrue(
++                        chat._process_messages(request, False).require_reasoning
++                    )
+                     response = chat._build_chat_response(request, [result], created=0)
+                     choice = response.choices[0]
+                     self.assertIsNone(choice.message.reasoning_content)
+@@ -240,16 +261,23 @@ class TestHandlerRequestSemantics(CustomTestCase):
+                     self.assertEqual(choice.finish_reason, "stop")
+                     self.assertEqual(response.usage.completion_tokens, len(ids))
+                     self.assertEqual(
+-                        response.usage.completion_tokens_details.reasoning_tokens, len(reasoning_ids)
++                        response.usage.completion_tokens_details.reasoning_tokens,
++                        len(reasoning_ids),
+                     )
+                     request.stream = True
+                     frames = asyncio.run(stream(request))
+                     deltas = [frame["choices"][0]["delta"] for frame in frames]
+-                    self.assertTrue(all(d.get("reasoning_content") is None for d in deltas))
+-                    self.assertEqual("".join(d.get("content") or "" for d in deltas), "Hello")
++                    self.assertTrue(
++                        all(d.get("reasoning_content") is None for d in deltas)
++                    )
++                    self.assertEqual(
++                        "".join(d.get("content") or "" for d in deltas), "Hello"
++                    )
+                     self.assertEqual(frames[-1]["usage"]["completion_tokens"], len(ids))
+                     self.assertEqual(
+-                        frames[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"],
++                        frames[-1]["usage"]["completion_tokens_details"][
++                            "reasoning_tokens"
++                        ],
+                         len(reasoning_ids),
+                     )
+ 
+diff --git a/test/registered/unit/entrypoints/test_ready.py b/test/registered/unit/entrypoints/test_ready.py
+index dddb53fcf5a266cc1bef6e9d041c1104aea9e6bb..01f3ab9614084767f214d7e67a085be9b4a6f69e 100644
+--- a/test/registered/unit/entrypoints/test_ready.py
++++ b/test/registered/unit/entrypoints/test_ready.py
+@@ -105,8 +105,14 @@ class TestHealthProbeCleanup(unittest.IsolatedAsyncioTestCase):
+         event_loop.sleep = tick
+         request = SimpleNamespace(url=SimpleNamespace(path="/health_generate"))
+         with (
+-            patch.object(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager)),
+-            patch.object(http_server, "get_disagg", return_value=SimpleNamespace(disaggregation_mode="null")),
++            patch.object(
++                http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager)
++            ),
++            patch.object(
++                http_server,
++                "get_disagg",
++                return_value=SimpleNamespace(disaggregation_mode="null"),
++            ),
+             patch.object(http_server, "HEALTH_CHECK_TIMEOUT", 1),
+             patch.object(http_server, "asyncio", event_loop),
+             patch.object(http_server, "time", clock),
+@@ -137,7 +143,9 @@ class TestHealthProbeCleanup(unittest.IsolatedAsyncioTestCase):
+             await self.run_probe(cancel=True)
+ 
+     async def test_disconnected_probe_does_not_count_as_heartbeat(self):
+-        result = await self.run_probe(error=http_server.RequestDisconnected("probe closed"))
++        result = await self.run_probe(
++            error=http_server.RequestDisconnected("probe closed")
++        )
+         self.assertEqual(result, (503, ServerStatus.UnHealthy))
+ 
+     async def test_engine_error_surfaces_even_with_heartbeat(self):
+diff --git a/test/registered/unit/layers/test_engram_private.py b/test/registered/unit/layers/test_engram_private.py
+index 36c1fbccc75dd99a1c9b13de8826f56da05594f5..a21b848e8834c25bb4f8bd35d96af6d72d5c257f 100644
+--- a/test/registered/unit/layers/test_engram_private.py
++++ b/test/registered/unit/layers/test_engram_private.py
+@@ -41,16 +41,32 @@ def tiny_hasher(device):
+ 
+ def load_tables(mxfp4):
+     """Use identical checkpoint tensors on every rank, including nonuniform scales."""
+-    get_context().override("test", engram_config=EngramConfig.from_dict({"placement": "cpu_private"}))
++    get_context().override(
++        "test", engram_config=EngramConfig.from_dict({"placement": "cpu_private"})
++    )
+     gen = torch.Generator().manual_seed(147)
+     tables, embeds = [], []
+     for i, rows in enumerate(LAYOUT.num_embeddings):
+-        embed = EngramEmbedding(rows, LAYOUT.head_dim, LAYOUT.layer_ids[i], LAYOUT.column_bounds(i), mxfp4=mxfp4)
++        embed = EngramEmbedding(
++            rows,
++            LAYOUT.head_dim,
++            LAYOUT.layer_ids[i],
++            LAYOUT.column_bounds(i),
++            mxfp4=mxfp4,
++        )
+         if mxfp4:
+-            weight = torch.randint(256, (rows, embed.row_bytes), dtype=torch.uint8, generator=gen)
++            weight = torch.randint(
++                256, (rows, embed.row_bytes), dtype=torch.uint8, generator=gen
++            )
+         else:
+             weight = torch.randn(rows, embed.dim, generator=gen).to(torch.float8_e4m3fn)
+-        scale = torch.randint(100, 141, (rows, embed.dim // FP8_BLOCK_SIZE), dtype=torch.uint8, generator=gen)
++        scale = torch.randint(
++            100,
++            141,
++            (rows, embed.dim // FP8_BLOCK_SIZE),
++            dtype=torch.uint8,
++            generator=gen,
++        )
+         scale[0, 0] = 0
+         scale = scale.view(torch.float8_e8m0fnu)
+         embed.weight.weight_loader(embed.weight, weight)
+@@ -65,10 +81,20 @@ class TestEngramPrivate(CustomTestCase):
+         private = {"placement": "cpu_private"}
+         expected = EngramConfig(placement="cpu_private")
+         self.assertEqual(EngramConfig.from_dict(private), expected)
+-        self.assertEqual(EngramConfig.from_dict({**private, "lookup": "collective"}), expected)
+-        self.assertEqual(EngramConfig.from_dict({**private, "lookup": "all_reduce"}).lookup, "all_reduce")
+-        for key, value in (("replication", "per_node"), ("replication", "group_shards"),
+-                           ("lookup", "peer_read"), ("lookup", "reduce_scatter"), ("lookup", "all_to_all")):
++        self.assertEqual(
++            EngramConfig.from_dict({**private, "lookup": "collective"}), expected
++        )
++        self.assertEqual(
++            EngramConfig.from_dict({**private, "lookup": "all_reduce"}).lookup,
++            "all_reduce",
++        )
++        for key, value in (
++            ("replication", "per_node"),
++            ("replication", "group_shards"),
++            ("lookup", "peer_read"),
++            ("lookup", "reduce_scatter"),
++            ("lookup", "all_to_all"),
++        ):
+             with self.subTest(value=value), self.assertRaisesRegex(ValueError, value):
+                 EngramConfig.from_dict({**private, key: value})
+ 
+@@ -82,32 +108,49 @@ class TestEngramPrivate(CustomTestCase):
+                         self.assertIsNone(embed.host_table.device_ptr)
+                         self.assertFalse(embed.records.is_pinned())
+                         self.assertEqual(embed.host_table.nbytes, embed.records.numel())
+-                        self.assertEqual(embed.weight.data_ptr(), embed.records.data_ptr())
++                        self.assertEqual(
++                            embed.weight.data_ptr(), embed.records.data_ptr()
++                        )
+                         self.assertEqual(embed.lookup, "all_reduce")
+                     for n in (13, 513):
+                         hasher = tiny_hasher("cpu")
+                         tokens = torch.arange(n * 4).view(n, 4) % 16
+-                        ids, _ = hasher.hash_windows(tokens, torch.zeros_like(tokens, dtype=torch.bool))
++                        ids, _ = hasher.hash_windows(
++                            tokens, torch.zeros_like(tokens, dtype=torch.bool)
++                        )
+                         stager = EngramPrivateStager.__new__(EngramPrivateStager)
+                         stager.embeds = embeds
+                         stager.col_lo, stager.cols = rank * 3, 3
+                         stager.record = embeds[0].records.shape[1]
+-                        stager.row_starts = {"cpu": torch.tensor([e.row_start for e in embeds]).view(1, -1, 1)}
++                        stager.row_starts = {
++                            "cpu": torch.tensor([e.row_start for e in embeds]).view(
++                                1, -1, 1
++                            )
++                        }
+                         stager.threads, stager.inline_tokens = 4, 512
+                         out = torch.empty(stager._shape(n), dtype=torch.uint8)
+                         with ThreadPoolExecutor(4) as pool:
+                             stager.pool = pool if n > 512 else None
+                             stager.gather(stager.local_ids(ids), out)
+                         for i, (weight, scale) in enumerate(tables):
+-                            all_records = torch.cat((weight.view(torch.uint8), scale.view(torch.uint8)), dim=1)
+-                            want = all_records[ids[:, i, stager.col_lo : stager.col_lo + stager.cols]]
++                            all_records = torch.cat(
++                                (weight.view(torch.uint8), scale.view(torch.uint8)),
++                                dim=1,
++                            )
++                            want = all_records[
++                                ids[:, i, stager.col_lo : stager.col_lo + stager.cols]
++                            ]
+                             self.assertTrue(torch.equal(out[:, i], want))
+ 
+     def test_hash_peek_preserves_decode_history(self):
+         hasher = tiny_hasher("cpu")
+         hasher.history[:2] = torch.tensor([[0, 1, 2], [2, 3, 4]])
+-        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE, req_pool_indices=torch.arange(2),
+-                                positions=torch.tensor([4, 6]), out_cache_loc=torch.tensor([3, 0]))
++        batch = SimpleNamespace(
++            forward_mode=ForwardMode.DECODE,
++            req_pool_indices=torch.arange(2),
++            positions=torch.tensor([4, 6]),
++            out_cache_loc=torch.tensor([3, 0]),
++        )
+         tokens = torch.tensor([5, 7])
+         history = hasher.history.clone()
+         peek = hasher(tokens, batch, commit=False)
+diff --git a/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py b/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py
+index c3cbebead919b6e66f8a7425fc27238f21621cf4..aee608abe5d6d22b23bff7c6bd26bc594684f610 100644
+--- a/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py
++++ b/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py
+@@ -40,9 +40,16 @@ def _model(group):
+     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
+     nn.Module.__init__(model)
+     model.config = SimpleNamespace(
+-        num_hidden_layers=1, hidden_size=16, q_lora_rank=12, head_dim=4,
+-        num_attention_heads=4, o_groups=2, o_lora_rank=4,
+-        n_shared_experts=1, n_routed_experts=4, moe_intermediate_size=10,
++        num_hidden_layers=1,
++        hidden_size=16,
++        q_lora_rank=12,
++        head_dim=4,
++        num_attention_heads=4,
++        o_groups=2,
++        o_lora_rank=4,
++        n_shared_experts=1,
++        n_routed_experts=4,
++        moe_intermediate_size=10,
+     )
+     model.model = nn.Module()
+     layer = nn.Module()
+@@ -100,34 +107,54 @@ def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
+             b.chunk(2, dim=0)[rank] if target == "wq_b" else b,
+         )
+     adapter = LoRAAdapter(
+-        "unc", config, model.config,
++        "unc",
++        config,
++        model.config,
+         LoadConfig(model_loader_extra_config={"enable_multithread_load": False}),
+-        manager.lora_backend, model,
++        manager.lora_backend,
++        model,
+     )
+     if rank == 0:
+         save_file(weights, str(tmp_path / "adapter_model.safetensors"))
+         loader_config = SimpleNamespace(
+-            weight_loader_disable_mmap=False, weight_loader_prefetch_checkpoints=False,
+-            weight_loader_prefetch_num_threads=1, weight_loader_drop_cache_after_load=False,
++            weight_loader_disable_mmap=False,
++            weight_loader_prefetch_checkpoints=False,
++            weight_loader_prefetch_num_threads=1,
++            weight_loader_drop_cache_after_load=False,
+         )
+         with (
+             patch("sglang.srt.model_loader.loader.get_server_args", return_value=None),
+-            patch("sglang.srt.model_loader.loader.get_model", return_value=loader_config),
++            patch(
++                "sglang.srt.model_loader.loader.get_model", return_value=loader_config
++            ),
+         ):
+             adapter.initialize_weights()
+     else:
+         adapter.initialize_weights_from_tensors(weights)
+ 
+     parallel = SimpleNamespace(
+-        tp_size=2, tp_rank=rank, attn_tp_size=2,
+-        moe_ep_size=2, moe_ep_rank=rank, moe_tp_size=1, moe_tp_rank=0,
++        tp_size=2,
++        tp_rank=rank,
++        attn_tp_size=2,
++        moe_ep_size=2,
++        moe_ep_rank=rank,
++        moe_tp_size=1,
++        moe_tp_rank=0,
+     )
+     with patch("sglang.srt.lora.mem_pool.get_parallel", return_value=parallel):
+         pool = LoRAMemoryPool(
+-            base_hf_config=model.config, max_loras_per_batch=1, dtype=torch.float32,
+-            max_lora_rank=45, target_modules=manager.target_modules, base_model=model,
+-            eviction_policy="lru", lora_added_tokens_size=0, lora_layer_ids=[0],
+-            has_embed_tokens_lora=False, has_lm_head_lora=False, strict_loading=True,
++            base_hf_config=model.config,
++            max_loras_per_batch=1,
++            dtype=torch.float32,
++            max_lora_rank=45,
++            target_modules=manager.target_modules,
++            base_model=model,
++            eviction_policy="lru",
++            lora_added_tokens_size=0,
++            lora_layer_ids=[0],
++            has_embed_tokens_lora=False,
++            has_lm_head_lora=False,
++            strict_loading=True,
+         )
+     assert pool.can_support(config)
+     assert pool.A_buffer.keys() == pool.B_buffer.keys() == targets
+@@ -143,7 +170,8 @@ def test_checkpoint_aliases_and_indexer_namespace():
+         DeepseekV4ForCausalLM,
+     ) == {"gate_up_proj", "down_proj"}
+     assert get_normalized_target_modules(["wq_b", "indexer.wq_b", "attn.wq_b"]) == {
+-        "indexer.wq_b", "wq_b",
++        "indexer.wq_b",
++        "wq_b",
+     }
+ 
+ 
+diff --git a/test/registered/unit/lora/test_grouped_wo_a_lora.py b/test/registered/unit/lora/test_grouped_wo_a_lora.py
+index 5f873cc8ada2d0baf0bbbe1cc0bfa198e6772ed8..6315cac3c1cf13c788a22206fdadf726fb48688c 100644
+--- a/test/registered/unit/lora/test_grouped_wo_a_lora.py
++++ b/test/registered/unit/lora/test_grouped_wo_a_lora.py
+@@ -109,7 +109,9 @@ def test_grouped_lora_matches_token_and_group_reference(mode):
+         rows, rank = slice(start, start + length), ranks[slot]
+         if rank:
+             for group in range(groups):
+-                hidden = (x_cpu[rows, group].float() @ a[slot, :rank].float().T).to(dtype)
++                hidden = (x_cpu[rows, group].float() @ a[slot, :rank].float().T).to(
++                    dtype
++                )
+                 delta = hidden.float() @ b[slot, group, :, :rank].float().T
+                 expected[rows, group] += (delta * scales[slot]).to(dtype)
+         start += length
+diff --git a/test/registered/unit/mem_cache/test_hicache_host_register.py b/test/registered/unit/mem_cache/test_hicache_host_register.py
+index a9f7507ffb904da24dd1633fad57e16dd1e1a60d..7cdf9c107cc042992043f69005a767e920fd0f5e 100644
+--- a/test/registered/unit/mem_cache/test_hicache_host_register.py
++++ b/test/registered/unit/mem_cache/test_hicache_host_register.py
+@@ -459,7 +459,9 @@ class TestHiCacheHostRegister(unittest.TestCase):
+                     base._hugetlb_supported(source, torch.device("cuda:1"))
+                 )
+ 
+-    @unittest.skipUnless(torch.version.cuda and torch.cuda.is_available(), "requires CUDA")
++    @unittest.skipUnless(
++        torch.version.cuda and torch.cuda.is_available(), "requires CUDA"
++    )
+     def test_v4_cuda_host_alloc_views_survive_pool_destroy(self):
+         pages = torch.arange(16, dtype=torch.uint8, device="cuda").reshape(2, 8)
+         state = DSV4StateBufferInfo(pages=pages, ring_size=1, dtype=pages.dtype)
+@@ -476,7 +478,9 @@ class TestHiCacheHostRegister(unittest.TestCase):
+                 view.copy_(pages, non_blocking=True)
+                 pool.destroy()
+                 self.assertTrue(view.is_pinned())
+-                self.assertTrue(torch.equal(view.to(pages.device, non_blocking=True), pages))
++                self.assertTrue(
++                    torch.equal(view.to(pages.device, non_blocking=True), pages)
++                )
+ 
+     def test_cuda_host_alloc_preserves_registration_and_storage_allocators(self):
+         for enabled, cuda_version, allocator_type in (
+diff --git a/test/registered/unit/models/test_deepseek_v4_lora_targets.py b/test/registered/unit/models/test_deepseek_v4_lora_targets.py
+index 8d307ff890309ef792c38dae00a30517c1c3a83e..09d062e42f47dac682a16be4be838969c1d65472 100644
+--- a/test/registered/unit/models/test_deepseek_v4_lora_targets.py
++++ b/test/registered/unit/models/test_deepseek_v4_lora_targets.py
+@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
+ import torch
+ 
+ from sglang.srt.arg_groups import deepseek_v4_hook
+-from sglang.srt.arg_groups.overrides import resolving_view
++from sglang.srt.arg_groups.model_override_base import resolving_view
+ from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
+ from sglang.srt.model_executor.cuda_graph_config import (
+     Backend,
+diff --git a/test/registered/unit/multimodal/test_base_processor_bad_input.py b/test/registered/unit/multimodal/test_base_processor_bad_input.py
+index 86b5e7d18a4b1b2cbeb3fa6c16e87068a7ba75bc..26783a231c16474eb7e96a94555d1f0c8eb8445e 100644
+--- a/test/registered/unit/multimodal/test_base_processor_bad_input.py
++++ b/test/registered/unit/multimodal/test_base_processor_bad_input.py
+@@ -78,7 +78,9 @@ class TestBadInputIsClientError(CustomTestCase):
+         )
+         for media in (malformed_png, Image.open(io.BytesIO(malformed_png))):
+             with self.subTest(media_type=type(media).__name__):
+-                with self.assertRaisesRegex(ValueError, "Could not load client image") as ctx:
++                with self.assertRaisesRegex(
++                    ValueError, "Could not load client image"
++                ) as ctx:
+                     _StubProcessor._load_single_item(media, Modality.IMAGE)
+                 self.assertIsInstance(ctx.exception.__context__.__cause__, OSError)
+                 self.assertTrue(ctx.exception.__suppress_context__)
+@@ -126,16 +128,22 @@ class TestServerFaultStaysServerError(CustomTestCase):
+     def test_image_source_os_error(self):
+         with patch(
+             "sglang.srt.multimodal.media_io.get_image_bytes",
+-            side_effect=OSError(errno.EMFILE, "too many open files", "private-image.png"),
++            side_effect=OSError(
++                errno.EMFILE, "too many open files", "private-image.png"
++            ),
+         ):
+             with self.assertRaisesRegex(RuntimeError, f"errno={errno.EMFILE}") as ctx:
+-                _StubProcessor._load_single_item("file:///private-image.png", Modality.IMAGE)
++                _StubProcessor._load_single_item(
++                    "file:///private-image.png", Modality.IMAGE
++                )
+         self.assertNotIn("private-image.png", str(ctx.exception))
+ 
+     def test_os_failure_during_pil_decode_stays_server_error(self):
+         image = Image.new("RGB", (1, 1))
+         with (
+-            patch.object(image, "load", side_effect=OSError(errno.ENOMEM, "allocation failed")),
++            patch.object(
++                image, "load", side_effect=OSError(errno.ENOMEM, "allocation failed")
++            ),
+             self.assertRaisesRegex(RuntimeError, f"errno={errno.ENOMEM}"),
+         ):
+             _StubProcessor._load_single_item(image, Modality.IMAGE)
+@@ -161,7 +169,7 @@ class _LoaderStub(_StubProcessor):
+ 
+ class TestImageFailurePrivacy(CustomTestCase):
+     def test_fetch_failure_keeps_signed_url_out_of_logs_and_error(self):
+-        from sglang.srt.multimodal.multimodal_processor_mixin import logger
++        from sglang.srt.utils import logger
+ 
+         processor = object.__new__(_LoaderStub)
+         secret = "private-signature-sentinel"
+@@ -180,7 +188,11 @@ class TestImageFailurePrivacy(CustomTestCase):
+             try:
+                 asyncio.run(
+                     processor._load_media_lists(
+-                        [url], None, None, audio_sample_rate=None, discard_alpha_channel=True
++                        [url],
++                        None,
++                        None,
++                        audio_sample_rate=None,
++                        discard_alpha_channel=True,
+                     )
+                 )
+             except ValueError:
+diff --git a/test/registered/unit/observability/test_req_time_stats.py b/test/registered/unit/observability/test_req_time_stats.py
+index 49b4f935b9e10985f5a7ea19a31e72c5262d9672..21476c2935d2c47d391ce17b40422664149dd006 100644
+--- a/test/registered/unit/observability/test_req_time_stats.py
++++ b/test/registered/unit/observability/test_req_time_stats.py
+@@ -54,7 +54,9 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
+         req.cached_tokens = 1
+         req.prefill_attempt_count = 1
+         req.has_log_time_stats = False
+-        req.time_stats = rts.SchedulerReqTimeStats(disagg_mode=rts.DisaggregationMode.NULL)
++        req.time_stats = rts.SchedulerReqTimeStats(
++            disagg_mode=rts.DisaggregationMode.NULL
++        )
+ 
+         self.assertEqual(
+             repr([req]), "[Req(input_tokens=2, output_tokens=1, has_grammar=True)]"
+@@ -65,8 +67,15 @@ class TestSchedulerRequestDiagnostics(CustomTestCase):
+         self.assertEqual(len(captured.records), 1)
+         message = captured.records[0].getMessage()
+         for field in (
+-            "rid=correlation-id", "input_len=2", "cached_input_len=1", "output_len=1",
+-            "attempts=1", "type=unified", "queue_duration=", "forward_duration=", "entry_time=",
++            "rid=correlation-id",
++            "input_len=2",
++            "cached_input_len=1",
++            "output_len=1",
++            "attempts=1",
++            "type=unified",
++            "queue_duration=",
++            "forward_duration=",
++            "entry_time=",
+         ):
+             self.assertIn(field, message)
+         for payload in ("7654321", "7654322", "7654323", "private-schema-marker"):
+diff --git a/test/registered/unit/spec/test_dspark_accept_tail.py b/test/registered/unit/spec/test_dspark_accept_tail.py
+index 0fa438ac7d43523ddf21ff3b5018bd6fb5f289b0..91baf6c4cd6750ee067a202cdbfd79cbd529ab88 100644
+--- a/test/registered/unit/spec/test_dspark_accept_tail.py
++++ b/test/registered/unit/spec/test_dspark_accept_tail.py
+@@ -113,7 +113,9 @@ class TestAcceptTailParity(CustomTestCase):
+         accepted = cols[:, :-1] < graph.correct_len[:, None]
+         expected[:, :-1] = torch.where(accepted, draft_tokens, 0)
+         expected.scatter_(
+-            1, graph.correct_len.long()[:, None], graph.bonus.to(expected.dtype)[:, None]
++            1,
++            graph.correct_len.long()[:, None],
++            graph.bonus.to(expected.dtype)[:, None],
+         )
+         self.assertTrue(torch.equal(graph.out_tokens, expected))
+         self.assertEqual(

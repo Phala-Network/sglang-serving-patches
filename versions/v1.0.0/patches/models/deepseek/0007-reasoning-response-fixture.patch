@@ -1,0 +1,12 @@
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+index 18781fdf261cf3591e0f988ac64d5e0627f48332..3da0c109b15f5dee111bdb81c1425ede46709a63 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+@@ -204,6 +204,7 @@ class TestHandlerRequestSemantics(CustomTestCase):
+         finish = {"type": "stop", "matched": eos}
+         meta = dict(
+             id="chat",
++            weight_version="default",
+             prompt_tokens=4,
+             reasoning_tokens=len(reasoning_ids),
+             completion_tokens=len(ids),

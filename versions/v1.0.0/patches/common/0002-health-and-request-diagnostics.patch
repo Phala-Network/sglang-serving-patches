@@ -1,0 +1,529 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index a60657fbd783ee61b796fc746ba1e79f30193617..286d8897fd7fcf6e01cbd9e19d5be30dab95f6f0 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -32,7 +32,7 @@ import threading
+ import time
+ import traceback
+ import uuid
+-from contextlib import asynccontextmanager
++from contextlib import aclosing, asynccontextmanager
+ from functools import partial
+ from http import HTTPStatus
+ from typing import (
+@@ -184,6 +184,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
+ )
+ from sglang.srt.managers.scheduler import run_scheduler_process
+ from sglang.srt.managers.tokenizer_manager import (
++    RequestDisconnected,
+     ServerStatus,
+     TokenizerManager,
+     get_tokenizer_worker_class,
+@@ -812,35 +813,54 @@ async def health_generate(request: Request) -> Response:
+             rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
+         )
+ 
++    manager = _global_state.tokenizer_manager
++
+     async def gen():
+-        async for _ in _global_state.tokenizer_manager.generate_request(gri, request):
+-            break
++        try:
++            async with aclosing(manager.generate_request(gri, request)) as responses:
++                async for _ in responses:
++                    break
++        except RequestDisconnected:
++            logger.debug("Health probe %s disconnected", rid)
+ 
+     task = asyncio.create_task(gen())
+-
+-    # As long as we receive any response from the detokenizer/scheduler, we consider the server is healthy.
+     tic = time.time()
+-    while time.time() < tic + HEALTH_CHECK_TIMEOUT:
+-        await asyncio.sleep(1)
+-        if _global_state.tokenizer_manager.last_receive_tstamp > tic:
++    try:
++        while time.time() < tic + HEALTH_CHECK_TIMEOUT:
++            await asyncio.sleep(1)
++            if task.done():
++                task.result()
++            # Any scheduler heartbeat suffices, even while the probe is queued.
++            if manager.last_receive_tstamp > tic:
++                manager.server_status = ServerStatus.Up
++                return Response(status_code=200)
++
++        tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
++        last_receive_time = time.strftime(
++            "%H:%M:%S", time.localtime(manager.last_receive_tstamp)
++        )
++        logger.error(
++            f"Health check failed. Server couldn't get a response from detokenizer for last "
++            f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
++            f"last_heartbeat time: {last_receive_time}"
++        )
++        manager.server_status = ServerStatus.UnHealthy
++        return Response(status_code=503)
++    finally:
++        if not task.done():
+             task.cancel()
+-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+-            _global_state.tokenizer_manager.server_status = ServerStatus.Up
+-            return Response(status_code=200)
+-
+-    task.cancel()
+-    tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
+-    last_receive_time = time.strftime(
+-        "%H:%M:%S", time.localtime(_global_state.tokenizer_manager.last_receive_tstamp)
+-    )
+-    logger.error(
+-        f"Health check failed. Server couldn't get a response from detokenizer for last "
+-        f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
+-        f"last_heartbeat time: {last_receive_time}"
+-    )
+-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+-    _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+-    return Response(status_code=503)
++        try:
++            await asyncio.gather(task, return_exceptions=True)
++            if not task.cancelled():
++                task.result()  # A failure while closing is also an engine fault.
++        finally:
++            # Completed requests already removed their state. In multi-worker mode
++            # abort_request would broadcast even for a RID the worker no longer owns.
++            if rid in manager.rid_to_state:
++                try:
++                    manager.abort_request(rid)
++                finally:
++                    manager.rid_to_state.pop(rid, None)
+ 
+ 
+ @app.get("/get_model_info")
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 0a285fd44d768a830853c12dbafcc2ffed9497f4..53c2a27d6a8e264fb06a007b70c027d4dcaf8643 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -1719,10 +1719,8 @@ class Req(ReqDllmMixin):
+ 
+     def __repr__(self):
+         return (
+-            f"Req(rid={self.rid}, "
+-            f"input_ids={self.origin_input_ids}, output_ids={self.output_ids}, "
+-            f"{self.grammar=}, "
+-            f"{self.sampling_params=})"
++            f"Req(input_tokens={len(self.origin_input_ids)}, "
++            f"output_tokens={len(self.output_ids)}, has_grammar={self.grammar is not None})"
+         )
+ 
+ 
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4ac9f3023e539245460db1e3a84526ac2af4f913..ed185bcab3ba7fca8180139f39f2a5042bb64db2 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2267,7 +2267,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     # Abort the request for disconnected requests (non-streaming, waiting queue)
+                     self.abort_request(obj.rid)
+                     # Use exception to kill the whole call stack and asyncio task
+-                    raise ValueError(
++                    raise RequestDisconnected(
+                         f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
+                     )
+                 continue
+@@ -2361,7 +2361,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     # Abort the request for disconnected requests (running)
+                     self.abort_request(obj.rid)
+                     # Use exception to kill the whole call stack and asyncio task
+-                    raise ValueError(
++                    raise RequestDisconnected(
+                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
+                     )
+ 
+@@ -2788,10 +2788,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         # Abort the request if the client is disconnected.
+         async def abort_request():
+             await asyncio.sleep(2)
+-            rids = [obj.rid] if obj.is_single else obj.rid
+-            for rid in rids:
+-                if rid in self.rid_to_state:
+-                    self.abort_request(rid)
++            # A caller can reuse a completed RID during the grace period. Batch
++            # children are the same objects cached by __getitem__ at registration.
++            owners = (
++                (obj,)
++                if getattr(obj, "is_single", False)
++                else obj.__dict__.get("_sub_obj_cache", {}).values()
++            )
++            for owner in owners:
++                state = self.rid_to_state.get(owner.rid)
++                if state is not None and state.obj is owner:
++                    self.abort_request(owner.rid)
+ 
+         background_tasks = BackgroundTasks()
+         background_tasks.add_task(abort_request)
+@@ -4340,6 +4347,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+             )
+ 
+ 
++class RequestDisconnected(ValueError):
++    """The request's HTTP peer disconnected and its scheduler abort was sent."""
++
++
+ class ServerStatus(Enum):
+     Up = "Up"
+     Starting = "Starting"
+diff --git a/python/sglang/srt/multimodal/media_io.py b/python/sglang/srt/multimodal/media_io.py
+index 7d426be7faeb1dc8d5f1f5fa35f125d33f1742fd..ddbf9385a41cd7f919580e0df010e9857cd182d2 100644
+--- a/python/sglang/srt/multimodal/media_io.py
++++ b/python/sglang/srt/multimodal/media_io.py
+@@ -590,6 +590,8 @@ def _load_image(
+     try:
+         image = Image.open(BytesIO(image_bytes))
+     except (OSError, SyntaxError) as e:
++        if isinstance(e, OSError) and e.errno is not None:
++            raise
+         raise ValueError(f"Could not decode image: {e}") from e
+     return _fully_load_pil_image(image)
+ 
+@@ -599,6 +601,8 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
+     try:
+         image.load()
+     except (OSError, SyntaxError) as e:
++        if isinstance(e, OSError) and e.errno is not None:
++            raise
+         raise ValueError(f"Could not decode image: {e}") from e
+     return image
+ 
+diff --git a/python/sglang/srt/multimodal/multimodal_processor_mixin.py b/python/sglang/srt/multimodal/multimodal_processor_mixin.py
+index f1b74b0fad6b4d1d7ec93a056b03879678e42a38..ec3197d86cc6b4ae60b40b46b9746ea52ac3f9e6 100644
+--- a/python/sglang/srt/multimodal/multimodal_processor_mixin.py
++++ b/python/sglang/srt/multimodal/multimodal_processor_mixin.py
+@@ -3,6 +3,7 @@ import concurrent.futures
+ from contextlib import contextmanager
+ from typing import Any, List, Optional, Tuple
+ 
++import requests
+ import torch
+ 
+ from sglang.srt.multimodal.media_io import (
+@@ -237,15 +238,21 @@ class MultimodalProcessorMixin:
+                 return load_audio(data, audio_sample_rate)
+ 
+         except CLIENT_MEDIA_EXCEPTIONS as e:
+-            data_str = str(data)
+-            if len(data_str) > 100:
+-                data_str = data_str[:100] + "..."
+-            raise ValueError(f"Error while loading data {data_str}: {e}") from e
++            # Both the source and fetch/decode errors may contain an entire data
++            # URI or a signed URL. Downstream handlers log and return this error.
++            cause = type(e).__name__
++            if isinstance(e, requests.HTTPError) and e.response is not None:
++                cause += f", status={e.response.status_code}"
++            raise ValueError(f"Could not load client {modality.name.lower()} ({cause})") from None
+         except Exception as e:
+-            data_str = str(data)
+-            if len(data_str) > 100:
+-                data_str = data_str[:100] + "..."
+-            raise RuntimeError(f"Error while loading data {data_str}: {e}") from e
++            # Keep the failing loader's stack and OS error number for operators,
++            # without logging the input filename or exception arguments.
++            cause = type(e).__name__
++            if isinstance(e, OSError) and e.errno is not None:
++                cause += f", errno={e.errno}"
++            raise RuntimeError(
++                f"Failed to load {modality.name.lower()} ({cause})"
++            ).with_traceback(e.__traceback__) from None
+ 
+     @staticmethod
+     def _get_preprocessed_input_format(data):
+diff --git a/test/registered/unit/entrypoints/test_ready.py b/test/registered/unit/entrypoints/test_ready.py
+index dca77871579c70e54c0f625a010569e3748dd1a7..dddb53fcf5a266cc1bef6e9d041c1104aea9e6bb 100644
+--- a/test/registered/unit/entrypoints/test_ready.py
++++ b/test/registered/unit/entrypoints/test_ready.py
+@@ -1,6 +1,8 @@
+ import asyncio
++import time
+ import unittest
+ from types import SimpleNamespace
++from unittest.mock import Mock, patch
+ 
+ from sglang.srt.entrypoints import http_server
+ from sglang.srt.managers.tokenizer_manager import ServerStatus, TokenizerManager
+@@ -54,6 +56,95 @@ class TestReadyEndpoint(CustomTestCase):
+         self.assertEqual(self.call_ready(gracefully_exit=True).status_code, 503)
+ 
+ 
++class TestHealthProbeCleanup(unittest.IsolatedAsyncioTestCase):
++    async def run_probe(
++        self, *, heartbeat=False, completed=False, error=None, cancel=False
++    ):
++        manager = SimpleNamespace(
++            gracefully_exit=False,
++            server_status=ServerStatus.Up,
++            is_generation=True,
++            last_receive_tstamp=0.0,
++            rid_to_state={"other": object()},
++        )
++        now = 100.0
++        closed = asyncio.Event()
++        probe_rid = None
++
++        async def generate(obj, request):
++            nonlocal probe_rid
++            probe_rid = obj.rid
++            manager.rid_to_state[probe_rid] = obj
++            try:
++                if error:
++                    raise error
++                if completed:
++                    del manager.rid_to_state[probe_rid]
++                    yield {}
++                else:
++                    await asyncio.Event().wait()
++            finally:
++                closed.set()
++
++        async def tick(_):
++            nonlocal now
++            await asyncio.sleep(0)
++            now += 1
++            if heartbeat:
++                manager.last_receive_tstamp = now
++            if cancel:
++                raise asyncio.CancelledError
++
++        manager.generate_request = generate
++        manager.abort_request = Mock(
++            side_effect=lambda rid: self.assertIn(rid, manager.rid_to_state)
++        )
++        clock = Mock(wraps=time)
++        clock.time.side_effect = lambda: now
++        event_loop = Mock(wraps=asyncio)
++        event_loop.sleep = tick
++        request = SimpleNamespace(url=SimpleNamespace(path="/health_generate"))
++        with (
++            patch.object(http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager)),
++            patch.object(http_server, "get_disagg", return_value=SimpleNamespace(disaggregation_mode="null")),
++            patch.object(http_server, "HEALTH_CHECK_TIMEOUT", 1),
++            patch.object(http_server, "asyncio", event_loop),
++            patch.object(http_server, "time", clock),
++        ):
++            try:
++                result = await http_server.health_generate(request)
++                return result.status_code, manager.server_status
++            finally:
++                self.assertTrue(closed.is_set())
++                self.assertEqual(set(manager.rid_to_state), {"other"})
++                if completed:
++                    manager.abort_request.assert_not_called()
++                else:
++                    manager.abort_request.assert_called_once_with(probe_rid)
++
++    async def test_heartbeat_aborts_and_joins_pending_probe(self):
++        self.assertEqual(await self.run_probe(heartbeat=True), (200, ServerStatus.Up))
++
++    async def test_completed_probe_closed_without_cross_worker_abort(self):
++        result = await self.run_probe(heartbeat=True, completed=True)
++        self.assertEqual(result, (200, ServerStatus.Up))
++
++    async def test_timeout_cleans_up_and_marks_unhealthy(self):
++        self.assertEqual(await self.run_probe(), (503, ServerStatus.UnHealthy))
++
++    async def test_handler_cancellation_joins_child(self):
++        with self.assertRaises(asyncio.CancelledError):
++            await self.run_probe(cancel=True)
++
++    async def test_disconnected_probe_does_not_count_as_heartbeat(self):
++        result = await self.run_probe(error=http_server.RequestDisconnected("probe closed"))
++        self.assertEqual(result, (503, ServerStatus.UnHealthy))
++
++    async def test_engine_error_surfaces_even_with_heartbeat(self):
++        with self.assertRaisesRegex(ValueError, "engine failed"):
++            await self.run_probe(heartbeat=True, error=ValueError("engine failed"))
++
++
+ class TestSageMakerPingEndpoint(CustomTestCase):
+     def call_ping(self, **state):
+         return _call_endpoint(http_server.sagemaker_health, **state)
+diff --git a/test/registered/unit/managers/test_tokenizer_manager_rid_cleanup.py b/test/registered/unit/managers/test_tokenizer_manager_rid_cleanup.py
+index 4453b9bea817ac8fc053549267f65733605dafe1..7b70a9e0f7e6a47ccc43dcb7c1606b8e493f7568 100644
+--- a/test/registered/unit/managers/test_tokenizer_manager_rid_cleanup.py
++++ b/test/registered/unit/managers/test_tokenizer_manager_rid_cleanup.py
+@@ -1846,6 +1846,31 @@ class TestPriorityRange(CustomTestCase):
+ class TestChatDisconnectAbort(CustomTestCase):
+     """Regression tests for Issue #46517: Disconnected chat requests must abort on scheduler."""
+ 
++    def test_delayed_stream_cleanup_preserves_reused_rid(self):
++        async def drive(batch):
++            tm = _make_tokenizer_manager(self)
++            tm.abort_request = Mock()
++            obj = (
++                GenerateReqInput(input_ids=[[1], [2]], rid=["reused", "pending"])
++                if batch
++                else GenerateReqInput(input_ids=[1], rid="reused")
++            )
++            obj.normalize_batch_and_arguments()
++            tm._init_req_state(obj)
++            cleanup = tm.create_abort_task(obj)
++            replacement = tm.rid_to_state["reused"] = _make_req_state("reused")
++            with patch("asyncio.sleep", new_callable=AsyncMock):
++                await cleanup()
++            if batch:
++                tm.abort_request.assert_called_once_with("pending")
++            else:
++                tm.abort_request.assert_not_called()
++            self.assertIs(tm.rid_to_state["reused"], replacement)
++
++        for batch in (False, True):
++            with self.subTest(batch=batch):
++                asyncio.run(drive(batch))
++
+     def test_completed_stream_cleanup_preserves_prefix_related_request(self):
+         """Finishing job must not abort job-1 when delayed response cleanup runs."""
+ 
+diff --git a/test/registered/unit/multimodal/test_base_processor_bad_input.py b/test/registered/unit/multimodal/test_base_processor_bad_input.py
+index d71683032f9ac4e487414a420a03fa0d128bed45..86b5e7d18a4b1b2cbeb3fa6c16e87068a7ba75bc 100644
+--- a/test/registered/unit/multimodal/test_base_processor_bad_input.py
++++ b/test/registered/unit/multimodal/test_base_processor_bad_input.py
+@@ -11,7 +11,9 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+ import asyncio
+ import base64
+ import binascii
++import errno
+ import io
++import traceback
+ import unittest
+ from concurrent.futures import ThreadPoolExecutor
+ from unittest.mock import MagicMock, patch
+@@ -76,20 +78,20 @@ class TestBadInputIsClientError(CustomTestCase):
+         )
+         for media in (malformed_png, Image.open(io.BytesIO(malformed_png))):
+             with self.subTest(media_type=type(media).__name__):
+-                with self.assertRaisesRegex(
+-                    ValueError, "Could not decode image"
+-                ) as ctx:
++                with self.assertRaisesRegex(ValueError, "Could not load client image") as ctx:
+                     _StubProcessor._load_single_item(media, Modality.IMAGE)
+-                self.assertIsInstance(ctx.exception.__cause__.__cause__, OSError)
++                self.assertIsInstance(ctx.exception.__context__.__cause__, OSError)
++                self.assertTrue(ctx.exception.__suppress_context__)
+ 
+     def test_decompression_bomb_image(self):
+         # 15000 x 15000 is above twice Image.MAX_IMAGE_PIXELS, so Pillow refuses it
+         # in Image.open, before decoding; a 1-bit PNG of that size is about 27 KB.
+         buf = io.BytesIO()
+         Image.new("1", (15000, 15000)).save(buf, format="PNG")
+-        with self.assertRaisesRegex(ValueError, "decompression bomb") as ctx:
++        with self.assertRaisesRegex(ValueError, "DecompressionBombError") as ctx:
+             _StubProcessor._load_single_item(buf.getvalue(), Modality.IMAGE)
+-        self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
++        self.assertIsInstance(ctx.exception.__context__, Image.DecompressionBombError)
++        self.assertTrue(ctx.exception.__suppress_context__)
+ 
+     def test_undecodable_audio_bytes(self):
+         # soundfile raises LibsndfileError, a RuntimeError -- not a ValueError.
+@@ -124,10 +126,19 @@ class TestServerFaultStaysServerError(CustomTestCase):
+     def test_image_source_os_error(self):
+         with patch(
+             "sglang.srt.multimodal.media_io.get_image_bytes",
+-            side_effect=OSError("too many open files"),
++            side_effect=OSError(errno.EMFILE, "too many open files", "private-image.png"),
+         ):
+-            with self.assertRaisesRegex(RuntimeError, "too many open files"):
+-                _StubProcessor._load_single_item("file:///image.png", Modality.IMAGE)
++            with self.assertRaisesRegex(RuntimeError, f"errno={errno.EMFILE}") as ctx:
++                _StubProcessor._load_single_item("file:///private-image.png", Modality.IMAGE)
++        self.assertNotIn("private-image.png", str(ctx.exception))
++
++    def test_os_failure_during_pil_decode_stays_server_error(self):
++        image = Image.new("RGB", (1, 1))
++        with (
++            patch.object(image, "load", side_effect=OSError(errno.ENOMEM, "allocation failed")),
++            self.assertRaisesRegex(RuntimeError, f"errno={errno.ENOMEM}"),
++        ):
++            _StubProcessor._load_single_item(image, Modality.IMAGE)
+ 
+ 
+ class TestClientMediaExceptions(CustomTestCase):
+@@ -148,6 +159,40 @@ class _LoaderStub(_StubProcessor):
+         raise NotImplementedError
+ 
+ 
++class TestImageFailurePrivacy(CustomTestCase):
++    def test_fetch_failure_keeps_signed_url_out_of_logs_and_error(self):
++        from sglang.srt.multimodal.multimodal_processor_mixin import logger
++
++        processor = object.__new__(_LoaderStub)
++        secret = "private-signature-sentinel"
++        url = f"https://media.example/image?signature={secret}"
++        response = requests.Response()
++        response.status_code = 403
++        fetch_error = requests.HTTPError(f"403 for {url}", response=response)
++        with (
++            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
++            patch(
++                "sglang.srt.multimodal.media_io.get_mm_http_session",
++                return_value=_session_raising(fetch_error),
++            ),
++            self.assertLogs(logger, level="INFO") as logs,
++        ):
++            try:
++                asyncio.run(
++                    processor._load_media_lists(
++                        [url], None, None, audio_sample_rate=None, discard_alpha_channel=True
++                    )
++                )
++            except ValueError:
++                error = traceback.format_exc()
++            else:
++                self.fail("the failed fetch must reject the request")
++        self.assertIn("HTTPError, status=403", error)
++        self.assertIn("index=0", "\n".join(logs.output))
++        self.assertNotIn(secret, error)
++        self.assertNotIn(secret, "\n".join(logs.output))
++
++
+ class TestPlaceholderMismatchIsClientError(CustomTestCase):
+     def test_more_placeholders_than_images(self):
+         """A prompt with more image placeholders than images must be a 400, not a 500."""
+diff --git a/test/registered/unit/observability/test_req_time_stats.py b/test/registered/unit/observability/test_req_time_stats.py
+index 29ceddb9b23189bca0571483a18c3232fbf0d7ad..49b4f935b9e10985f5a7ea19a31e72c5262d9672 100644
+--- a/test/registered/unit/observability/test_req_time_stats.py
++++ b/test/registered/unit/observability/test_req_time_stats.py
+@@ -41,6 +41,38 @@ def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
+     return _round_trip(stats.to_output_time_stats()).to_meta_info()
+ 
+ 
++class TestSchedulerRequestDiagnostics(CustomTestCase):
++    def test_watchdog_repr_and_unified_time_stats_exclude_payload(self):
++        from sglang.srt.managers.schedule_batch import Req, logger
++
++        req = Req.__new__(Req)
++        req.rid = "correlation-id"
++        req.origin_input_ids = [7654321, 7654322]
++        req.output_ids = [7654323]
++        req.grammar = req.sampling_params = "private-schema-marker"
++        req.bootstrap_room = None
++        req.cached_tokens = 1
++        req.prefill_attempt_count = 1
++        req.has_log_time_stats = False
++        req.time_stats = rts.SchedulerReqTimeStats(disagg_mode=rts.DisaggregationMode.NULL)
++
++        self.assertEqual(
++            repr([req]), "[Req(input_tokens=2, output_tokens=1, has_grammar=True)]"
++        )
++        with self.assertLogs(logger, level="INFO") as captured:
++            req.log_time_stats()
++            req.log_time_stats()
++        self.assertEqual(len(captured.records), 1)
++        message = captured.records[0].getMessage()
++        for field in (
++            "rid=correlation-id", "input_len=2", "cached_input_len=1", "output_len=1",
++            "attempts=1", "type=unified", "queue_duration=", "forward_duration=", "entry_time=",
++        ):
++            self.assertIn(field, message)
++        for payload in ("7654321", "7654322", "7654323", "private-schema-marker"):
++            self.assertNotIn(payload, message)
++
++
+ class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
+     def test_unset_stamp_stays_unset(self):
+         stats = rts.SchedulerReqTimeStats(enable_metrics=True)
