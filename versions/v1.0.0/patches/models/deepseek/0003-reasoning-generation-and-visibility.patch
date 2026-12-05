@@ -1,0 +1,325 @@
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index 36a77faef145f6a9899b94602fa5ecdefa342130..e133e09744140e86832b486ef2e0355b34abbe67 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -1065,6 +1065,12 @@ class ChatCompletionRequest(PDRoutingFields):
+         "models that expose a maximum-effort tier above 'high'; models that don't "
+         "support it treat it the same as 'high'.",
+     )
++    include_reasoning: Optional[StrictBool] = Field(
++        default=None,
++        description="Return reasoning content. False hides it without disabling thinking. "
++        "An explicit reasoning.exclude overrides this visibility setting.",
++    )
++    reasoning_exclude: bool = Field(default=False, exclude=True, repr=False)
+     thinking: Optional[Any] = Field(
+         default=None,
+         description="Thinking config such as {'type': 'adaptive'}. 'type' "
+@@ -1192,23 +1198,27 @@ class ChatCompletionRequest(PDRoutingFields):
+     def normalize_reasoning_inputs(cls, values: Dict):
+         r = values.get("reasoning")
+         thinking = None
++        include_reasoning = values.get("include_reasoning")
++        values["reasoning_exclude"] = include_reasoning is False
+ 
+         if r is not None and isinstance(r, dict):
++            if "exclude" in r:
++                if not isinstance(r["exclude"], bool):
++                    raise ValueError("reasoning.exclude must be a boolean")
++                values["reasoning_exclude"] = r["exclude"]
+             effort = r.get("effort")
+             if effort is None:
+                 effort = r.get("reasoning_effort")
+             if effort is not None:
+                 values["reasoning_effort"] = _parse_effort(effort, "reasoning effort")
+ 
+-            enabled = (
+-                r.get("enabled")
+-                if r.get("enabled") is not None
+-                else r.get("enable", False)
+-            )
++            enabled = r.get("enabled")
++            if enabled is None:
++                enabled = r.get("enable")
+             if isinstance(enabled, str):
+                 enabled = enabled.strip().lower() in {"1", "true", "yes", "y", "on"}
+-            if enabled:
+-                thinking = True
++            if enabled is not None:
++                thinking = bool(enabled)
+ 
+         # thinking.effort outranks reasoning.effort and reasoning_effort;
+         # chat_template_kwargs still wins, since renderers only fill unset keys.
+@@ -1230,6 +1240,9 @@ class ChatCompletionRequest(PDRoutingFields):
+         elif isinstance(thinking_config, dict) and thinking is None:
+             thinking = True
+ 
++        if thinking is None and include_reasoning is True:
++            thinking = True
++
+         if thinking is not None:
+             ctk = values.get("chat_template_kwargs")
+             if not isinstance(ctk, dict):
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 13e7efb6d45434079fb2d638bd59324216e49a5a..b2c5a46b4bbd1bd17390efdb119f038706d86f83 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -868,7 +868,9 @@ class OpenAIServingChat(OpenAIServingBase):
+                 request,
+                 finish_reason_type,
+             )
+-            if reasoning_text:
++            if reasoning_text and request.reasoning_exclude:
++                remaining_logprobs = None
++            elif reasoning_text:
+                 usage = None
+                 if continuous_usage_stats:
+                     usage = UsageProcessor.calculate_token_usage(
+@@ -894,11 +896,12 @@ class OpenAIServingChat(OpenAIServingBase):
+                 remaining_logprobs = None
+ 
+             reasoning_parser = reasoning_parser_dict.get(index)
+-            if reasoning_parser is not None and wire.ends_reasoning(
+-                index,
+-                reasoning_parser.detector,
+-                reasoning_text,
+-                finishing=finishing,
++            if (
++                reasoning_parser is not None
++                and not request.reasoning_exclude
++                and wire.ends_reasoning(
++                    index, reasoning_parser.detector, reasoning_text, finishing=finishing
++                )
+             ):
+                 yield build_sse_content(
+                     omit_null_reasoning=wire.omit_null_delta,
+@@ -1024,6 +1027,9 @@ class OpenAIServingChat(OpenAIServingBase):
+         if not request.messages:
+             return "Messages cannot be empty."
+ 
++        if request.reasoning_exclude and not request.separate_reasoning:
++            return "Reasoning output exclusion requires separate_reasoning=true."
++
+         if (
+             request.chat_template_kwargs
+             and "chat_template" in request.chat_template_kwargs
+@@ -2609,6 +2615,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                             ""
+                             if self.reasoning_parser == "k2_horizon"
+                             and request.separate_reasoning
++                            and not request.reasoning_exclude
+                             else None
+                         ),
+                     )
+@@ -3046,7 +3053,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                     # Only K2 templates replay empty reasoning; other parsers report None.
+                     reasoning_content=(
+                         reasoning_text
+-                        if reasoning_text or self.reasoning_parser == "k2_horizon"
++                        if not request.reasoning_exclude
++                        and (reasoning_text or self.reasoning_parser == "k2_horizon")
+                         else None
+                     ),
+                 ),
+diff --git a/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py b/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
+index ad20722c5bad469ccadee1a221f76e60457ca0ff..6d84fd9dcc9e7ab7f9e8e31eda6fe205f9b69a9a 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
++++ b/python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py
+@@ -252,8 +252,10 @@ class DeepSeekRecipeChatEncodingAdapter:
+             model=request.model,
+             index=index,
+             usage=usage,
+-            logprobs=choice_logprobs,
+-            reasoning=delta.reasoning,
++            logprobs=(
++                None if request.reasoning_exclude and delta.reasoning else choice_logprobs
++            ),
++            reasoning="" if request.reasoning_exclude else delta.reasoning,
+             content=delta.content,
+             tool_calls=[
+                 ToolCall(
+diff --git a/test/registered/unit/entrypoints/openai/test_protocol.py b/test/registered/unit/entrypoints/openai/test_protocol.py
+index 3debfdc1382d4a8b5f61cb88795fba0de969ae10..14f049d9d3e1aef54e6734874753a0a97640f218 100644
+--- a/test/registered/unit/entrypoints/openai/test_protocol.py
++++ b/test/registered/unit/entrypoints/openai/test_protocol.py
+@@ -263,6 +263,44 @@ class TestChatCompletionRequest(CustomTestCase):
+             {"thinking": True, "enable_thinking": True},
+         )
+ 
++    def test_openrouter_reasoning_visibility_precedence(self):
++        messages = [{"role": "user", "content": "Hello"}]
++        cases = (
++            ({"include_reasoning": False}, True, None),
++            ({"include_reasoning": True}, False, True),
++            ({"reasoning": {"exclude": True}}, True, None),
++            ({"include_reasoning": False, "reasoning": {"exclude": False}}, False, None),
++            ({"include_reasoning": True, "reasoning": {"enabled": False}}, False, False),
++            ({"include_reasoning": True, "reasoning_effort": "none"}, False, False),
++        )
++        for fields, hidden, thinking in cases:
++            with self.subTest(fields=fields):
++                request = ChatCompletionRequest(messages=messages, **fields)
++                self.assertIs(request.reasoning_exclude, hidden)
++                self.assertIs((request.chat_template_kwargs or {}).get("thinking"), thinking)
++                self.assertNotIn("reasoning_exclude", request.model_dump())
++        for fields in (
++            {"include_reasoning": "false", "reasoning": {"exclude": True}},
++            {"reasoning": {"exclude": "true"}},
++            {"reasoning": {"exclude": None}},
++        ):
++            with self.subTest(fields=fields), self.assertRaises(ValidationError):
++                ChatCompletionRequest(messages=messages, **fields)
++
++    def test_openrouter_reasoning_toggle_preserves_explicit_false(self):
++        messages = [{"role": "user", "content": "Hello"}]
++        for field in ("enabled", "enable"):
++            with self.subTest(field=field):
++                request = ChatCompletionRequest(
++                    messages=messages, reasoning={field: False}
++                )
++                self.assertEqual(
++                    request.chat_template_kwargs,
++                    {"thinking": False, "enable_thinking": False},
++                )
++        unspecified = ChatCompletionRequest(messages=messages, reasoning={})
++        self.assertIsNone(unspecified.chat_template_kwargs)
++
+     def test_chat_completion_reasoning_effort_high_enables_thinking(self):
+         """Top-level reasoning_effort='high' enables thinking."""
+         messages = [{"role": "user", "content": "Hello"}]
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+index 50dbe96b96096520162132faf2a2f92a14ff792a..c8deecf2c241ae2c2240afd4f60cb8bf11737697 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+@@ -1,3 +1,4 @@
++import asyncio
+ import json
+ import unittest
+ from types import SimpleNamespace
+@@ -188,6 +189,126 @@ class TestHandlerRequestSemantics(CustomTestCase):
+         self.assertEqual(thinking.prompt_ids[-1], self._token("<think>"))
+         self.assertTrue(thinking.require_reasoning)
+ 
++    def test_hidden_reasoning_preserves_answer_and_usage(self):
++        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
++
++        chat = _serving(self, self.tokenizer, default_chat_template_kwargs={"thinking": True})
++        base = "deepseek/deepseek-v4.1-flash-1017"
++        messages = [{"role": "user", "content": "hi"}]
++        raw = "private plan</think>Hello"
++        reasoning_ids = self.tokenizer.encode("private plan", add_special_tokens=False)
++        eos = self._token("<｜end▁of▁sentence｜>")
++        ids = self.tokenizer.encode(raw, add_special_tokens=False) + [eos]
++        finish = {"type": "stop", "matched": eos}
++        meta = dict(
++            id="chat", prompt_tokens=4, reasoning_tokens=len(reasoning_ids),
++            completion_tokens=len(ids), finish_reason=finish,
++        )
++        result = {"text": raw, "output_ids": ids, "meta_info": meta}
++
++        async def stream(request):
++            frames = []
++            parsers = {}
++            for chunk_ids, end in ((reasoning_ids, None), (ids, "stop")):
++                event = {
++                    "output_ids": chunk_ids,
++                    "meta_info": {
++                        **meta,
++                        "completion_tokens": len(chunk_ids),
++                        "finish_reason": finish if end else None,
++                    },
++                }
++                async for chunk in chat._generate_stream_content(
++                    content=event, index=0, request=request, created=0,
++                    stream_offsets={}, reasoning_parser_dict={}, parser_dict=parsers,
++                    has_tool_calls={}, choice_logprobs=None, finish_reason_type=end,
++                    continuous_usage_stats=True, prompt_tokens={}, reasoning_tokens={},
++                    completion_tokens={},
++                ):
++                    frames.append(json.loads(chunk.removeprefix("data: ")))
++            return frames
++
++        for model in (base, base + ":unc"):
++            for fields in ({"include_reasoning": False}, {"reasoning": {"exclude": True}}):
++                with self.subTest(model=model, fields=fields):
++                    request = ChatCompletionRequest(model=model, messages=messages, **fields)
++                    self.assertTrue(chat._process_messages(request, False).require_reasoning)
++                    response = chat._build_chat_response(request, [result], created=0)
++                    choice = response.choices[0]
++                    self.assertIsNone(choice.message.reasoning_content)
++                    self.assertEqual(choice.message.content, "Hello")
++                    self.assertEqual(choice.finish_reason, "stop")
++                    self.assertEqual(response.usage.completion_tokens, len(ids))
++                    self.assertEqual(
++                        response.usage.completion_tokens_details.reasoning_tokens, len(reasoning_ids)
++                    )
++                    request.stream = True
++                    frames = asyncio.run(stream(request))
++                    deltas = [frame["choices"][0]["delta"] for frame in frames]
++                    self.assertTrue(all(d.get("reasoning_content") is None for d in deltas))
++                    self.assertEqual("".join(d.get("content") or "" for d in deltas), "Hello")
++                    self.assertEqual(frames[-1]["usage"]["completion_tokens"], len(ids))
++                    self.assertEqual(
++                        frames[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"],
++                        len(reasoning_ids),
++                    )
++
++    def test_hidden_reasoning_requires_separate_reasoning(self):
++        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
++
++        chat = _serving(self, self.tokenizer)
++        request = ChatCompletionRequest(
++            messages=[{"role": "user", "content": "hi"}],
++            include_reasoning=False,
++            separate_reasoning=False,
++        )
++        self.assertIn("separate_reasoning=true", chat._validate_request(request))
++
++    def test_reasoning_controls_override_deployment_default(self):
++        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
++
++        chat = _serving(
++            self, self.tokenizer, default_chat_template_kwargs={"thinking": True}
++        )
++        base = "deepseek/deepseek-v4.1-flash-1017"
++        for model in (base, base + ":unc"):
++            for fields, thinking in (
++                ({}, True),
++                ({"reasoning": {"enabled": False}}, False),
++                ({"reasoning_effort": "none"}, False),
++                ({"chat_template_kwargs": {"thinking": False}}, False),
++                (
++                    {
++                        "reasoning": {"enabled": False},
++                        "chat_template_kwargs": {"thinking": True},
++                    },
++                    True,
++                ),
++            ):
++                with self.subTest(model=model, fields=fields):
++                    request = ChatCompletionRequest(
++                        model=model,
++                        messages=[{"role": "user", "content": "hi"}],
++                        **fields,
++                    )
++                    prompt = chat._process_messages(request, False)
++                    self.assertEqual(prompt.require_reasoning, thinking)
++                    self.assertEqual(
++                        prompt.prompt_ids[-1],
++                        self._token("<think>" if thinking else "</think>"),
++                    )
++                    text = "plan</think>Hello" if thinking else "Hello"
++                    eos = self._token("<｜end▁of▁sentence｜>")
++                    result = chat._encoding_output().parse_chat_response(
++                        request=request,
++                        output_ids=self.tokenizer.encode(text, add_special_tokens=False)
++                        + [eos],
++                        finish_reason={"type": "stop", "matched": eos},
++                    )
++                    self.assertEqual(
++                        result[:2], ("plan" if thinking else None, "Hello")
++                    )
++
+     def test_request_effort_wins_over_the_server_default(self):
+         thinking = {"chat_template_kwargs": {"thinking": True}}
+         plain = _serving(self, self.tokenizer)

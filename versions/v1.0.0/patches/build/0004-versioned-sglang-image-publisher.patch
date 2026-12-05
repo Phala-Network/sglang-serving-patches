@@ -1,0 +1,857 @@
+diff --git a/.github/workflows/phala-source-check.yml b/.github/workflows/phala-source-check.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..faee686e015a66acd13dca0e4fbfb258d11d8115
+--- /dev/null
++++ b/.github/workflows/phala-source-check.yml
+@@ -0,0 +1,105 @@
++name: Phala DeepSeek V4.1 on SGLang v1.0.0
++
++on:
++  pull_request:
++    branches: ['codex/sglang-v1.0.0-maintenance']
++  push:
++    tags: ['sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1']
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++concurrency:
++  group: phala-dsv41-v100-${{ github.ref }}
++  cancel-in-progress: false
++
++jobs:
++  qualify:
++    if: github.ref_type != 'tag'
++    runs-on: ubuntu-24.04
++    timeout-minutes: 75
++    steps:
++      - &checkout
++        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
++        with:
++          persist-credentials: false
++          fetch-depth: 0
++      - &upstream
++        name: Verify the official source tag and its ancestry
++        run: |
++          git fetch --no-tags https://github.com/sgl-project/sglang.git refs/tags/v1.0.0
++          upstream=$(git rev-parse 'FETCH_HEAD^{commit}')
++          test "$upstream" = 168f85b3a1d85935da845cef2dd7fdd777329db1
++          git merge-base --is-ancestor "$upstream" HEAD
++          printf 'Verified upstream `sgl-project/sglang v1.0.0` at `%s`.\n' "$upstream" >> "$GITHUB_STEP_SUMMARY"
++      - &space
++        name: Free space for the pinned linux/amd64 CUDA image
++        run: |
++          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost
++          df -h /var/lib/docker
++      - name: Build from Git objects and qualify the installed image on Linux
++        run: bash docker/phala/v1.0.0/qualify.sh
++
++  release:
++    if: >-
++      github.repository == 'Phala-Network/sglang' && github.repository_id == '1324822097' &&
++      github.event_name == 'push' && github.ref == 'refs/tags/sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1' &&
++      github.event.created && !github.event.deleted && !github.event.forced
++    runs-on: ubuntu-24.04
++    timeout-minutes: 105
++    permissions:
++      contents: read
++      pull-requests: read
++      packages: write
++      id-token: write
++      attestations: write
++    env:
++      PACKAGE: ghcr.io/phala-network/sglang
++      RECIPE: docker/phala/v1.0.0
++    steps:
++      - *checkout
++      - *upstream
++      - &review
++        name: Verify the current tag and merged maintenance PR
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: bash "$RECIPE/review.sh"
++      - *space
++      - name: Build and publish the unnamed manifest by digest
++        id: build
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          set -euo pipefail
++          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
++          context=$(mktemp -d)
++          python3 "$RECIPE/image.py" context "$context"
++          docker buildx create --name phala-builder --driver docker-container --driver-opt image=moby/buildkit@sha256:72bda77240181301a0d5ee57d39fa58e4aabd7eff26f81bbf108088caf810f05
++          trap 'docker buildx rm phala-builder; docker logout ghcr.io' EXIT
++          docker buildx build --builder phala-builder --platform linux/amd64 --network none --provenance=false \
++            --build-arg "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" \
++            --output "type=image,name=$PACKAGE,push=true,push-by-digest=true,rewrite-timestamp=true" \
++            --metadata-file "$RUNNER_TEMP/manifest.json" "$context"
++          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/manifest.json")
++          echo "digest=$digest" >> "$GITHUB_OUTPUT"
++          echo "TEST_IMAGE=$PACKAGE@$digest" >> "$GITHUB_ENV"
++      - name: Pull and qualify the exact published digest
++        run: |
++          docker pull --platform linux/amd64 "$TEST_IMAGE"
++          bash "$RECIPE/qualify.sh" "$TEST_IMAGE"
++      - *review
++      - name: Publish and pull back the matching release tag
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: |
++          set -euo pipefail
++          ref=$(python3 "$RECIPE/promote.py" "${TEST_IMAGE##*@}")
++          docker pull --platform linux/amd64 "$PACKAGE:$GITHUB_REF_NAME"
++          test "$(docker inspect --format '{{.Id}}' "$PACKAGE:$GITHUB_REF_NAME")" = "$(docker inspect --format '{{.Id}}' "$TEST_IMAGE")"
++          printf 'Git tag `%s` • source `%s` • qualified OCI image `%s`\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" "$ref" >> "$GITHUB_STEP_SUMMARY"
++      - name: Attest the released registry digest
++        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
++        with:
++          subject-name: ghcr.io/phala-network/sglang
++          subject-digest: ${{ steps.build.outputs.digest }}
+diff --git a/docker/phala/v1.0.0/dsv41-models/models.lock.json b/docker/phala/v1.0.0/dsv41-models/models.lock.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..767e8252eb8208846b3aebaa74058b9ee01d5284
+--- /dev/null
++++ b/docker/phala/v1.0.0/dsv41-models/models.lock.json
+@@ -0,0 +1,107 @@
++{
++  "base": {
++    "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
++    "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
++    "git_tree": "76736ac6e1bda762b2b31fbcc02b19721bf3c6e5",
++    "files": {
++      ".gitattributes": [1594, "ed873bb9e14080be645f511c16c90a303e6112d92f8a8b50d6bbc60eeae45453"],
++      "LICENSE": [1084, "f2c6c602815669d292889e5be8c802f2ed950653b77999b1584e8e6aed25d040"],
++      "README.md": [5231, "b72b796e4f4c739eca5d0ad360a7679b39118ca7eb64891f7151a527b292c42a"],
++      "chat_template.jinja": [16722, "95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d"],
++      "config.json": [3311, "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879"],
++      "encoding/README.md": [12164, "a34a5ca98c65e5b5b2bedd693cc2e18e732fe50192723fb6937ae07219c23739"],
++      "encoding/encoding.py": [37962, "13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2"],
++      "encoding/test_encoding.py": [22449, "288b79c9ea7d018ae03b0dd3e54a8220cc3a2df1ff97f59907e75ed8112765d6"],
++      "encoding/tests/test_input_1.json": [2761, "6a5a86694e47169c8f0c9243a7e24cc5db05447be0d3d3a9891034e913c518de"],
++      "encoding/tests/test_input_2.json": [527, "fd985cda88e8640b8e2404d8e659f7006cad204eb41f73c9e6662b1f218c01aa"],
++      "encoding/tests/test_input_3.json": [2554, "4207613f15c79b95ad92074bdb8b2b81c5ce9cfdf15b7a67f58ded6bb3ec4fa5"],
++      "encoding/tests/test_input_4.json": [712, "4c3890a7bc042ec6396d98d024a39a73cdcffbe1d0253e852da0c35e65296f3e"],
++      "encoding/tests/test_input_5.json": [1143, "88289b0aac8d650aa55c4ffeb392818fff3a0ac83c2293ddfd90546804d5e5c4"],
++      "encoding/tests/test_output_1.txt": [2476, "91f79aa955717b414a82aabfb38bcd83ab5a998bd47db89d2a26338e8d3de550"],
++      "encoding/tests/test_output_2.txt": [294, "9fa162587b73ab9b315be5c88d433f9e0e681b4b36926952f289099ed9bc1dab"],
++      "encoding/tests/test_output_3.txt": [2481, "cf2b801d0738c88abb691bf4a096000c0e0737faab8a54a4ba5243c5513a3711"],
++      "encoding/tests/test_output_4.txt": [574, "94433b68370dcc69fa61efc5011b5d0e28685e4716fee1ee77fbbfc0c9935b54"],
++      "encoding/tests/test_output_5.txt": [408, "4d673091746553d1cb2e40a3fc01dc09a7c53c40627096a3e49c97a269a81f64"],
++      "inference/README.md": [2029, "2834402823199ee24e9a42bdf36a0fc6daf94448f444cb062c042a057a798f1c"],
++      "inference/config.json": [1982, "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809"],
++      "inference/convert.py": [9458, "035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76"],
++      "inference/engram.py": [8138, "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897"],
++      "inference/examples/example.txt": [332, "8456a2f1d5a15b7aa1f697567e34f79af0522fb694df7ac789dae9853fff165d"],
++      "inference/examples/example_harmony.json": [2156, "44ae84a3cbd360b1b8d303ed4006756afb77e5d014c4abb7c61ff9b9a094f6ea"],
++      "inference/examples/images/carrots.jpeg": [212495, "5df896a4a07e127281c60fc957f8b3d73f4735b3258a0bf762b4383557f8fa9a"],
++      "inference/examples/images/corn.jpeg": [56122, "251fe7ad58f44db139a6af5ed489e027eca93ae60878b83f3e709c7d6f0112a1"],
++      "inference/generate.py": [8722, "8668d67f7d108e32b90d50cb0d8606889ceb2219bfe95741d84e22f70768e9f0"],
++      "inference/image_processor.py": [7699, "482759e3bcc4e9bb5ee582b244cc563f5d0e163d8b48dda91ebb7106e62f9272"],
++      "inference/kernel.py": [23790, "1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455"],
++      "inference/model.py": [61669, "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"],
++      "inference/requirements.txt": [98, "be82bcd5775ccf8361ddd22cac53ef7b3b83434697fc3c61c75870450fb9437e"],
++      "inference/run.sh": [1759, "91eddd7895f9fcd9bace53c21128c506e741e770f3c1a02464eff51f60401dfb"],
++      "inference/vision.py": [4457, "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c"],
++      "model-00001-of-00048.safetensors": [970533624, "13bd121075f0b68cb7e8e8021a1011d42a81a83f557a2602fd9c07d52fddb0ec"],
++      "model-00002-of-00048.safetensors": [1323858272, "43616eebd88dd4f1f1b642772356fc160478d1d9d04edd240431e7d065d2eda7"],
++      "model-00003-of-00048.safetensors": [7389759032, "41611994fc9b27829b757d72257570d65a976fe65b8c6df8641adcd139d65ded"],
++      "model-00004-of-00048.safetensors": [7389759032, "e8e901b3cb1ab46f32729c7eaab37bd774a09094f0a02c51a60e883f779f2c39"],
++      "model-00005-of-00048.safetensors": [7405953784, "c5df71c02d6a22bcb20a0dbbcda9c6b65aa104f44415102a9a6a03bee92bb9de"],
++      "model-00006-of-00048.safetensors": [7389759032, "a5d42afde2aee33619fb7a674b4c737c38d1f1d47a636a26f3edfb3b54164167"],
++      "model-00007-of-00048.safetensors": [7389759032, "24856942add8f73f5e1fbaea1e9c9b6ff597fd1b4aa4651d789833dd3a5a2ab9"],
++      "model-00008-of-00048.safetensors": [7389759032, "7bf5f7afb5d2bacad49feffb049989fb365d6dbf96986e76265bd7a7a3469564"],
++      "model-00009-of-00048.safetensors": [7389759032, "e6ae47e9daca138fda8c04f833c8328eb21671c37d1c8e2c3f7a82aac26649f6"],
++      "model-00010-of-00048.safetensors": [7389759032, "835e9a8b0a28cc571cb1cf9e6014b3d5eb84ac41990a8aa4519e1ac435d7e23c"],
++      "model-00011-of-00048.safetensors": [7405953784, "5df968edefe59033e451ff8512bef57da2cf97b57b4e7a1380118489dd02915b"],
++      "model-00012-of-00048.safetensors": [7389759032, "4f97bf292f58178ecdf593b55252a401d6e9102f18625a4fccc52b8ee57e7be0"],
++      "model-00013-of-00048.safetensors": [7389761368, "1b8567854887396840eb5392ca763101308064a142cb36156159096e581659eb"],
++      "model-00014-of-00048.safetensors": [7389761368, "e5ba6d7e4380728ad70b8208676075a898f80a64c3618060f1b81e4218a159d1"],
++      "model-00015-of-00048.safetensors": [7389761368, "f4b29d936024e68f44fb14d0ffffb15b42b27be04b4a0296acdae695afa94c30"],
++      "model-00016-of-00048.safetensors": [7389761368, "3aa67228351c80e708dab4ac7f6e56b19000649cce2cd655def3168a3de4115c"],
++      "model-00017-of-00048.safetensors": [7405956128, "b704eec7b7aa1bad6c9d57fa7f61f2db28862e8e5fc2468fd9d872689c778c7d"],
++      "model-00018-of-00048.safetensors": [7389761368, "1405cf03376739f46e72e6cdd4d404969f1b94c717bb01782a300e2fbbd17e29"],
++      "model-00019-of-00048.safetensors": [7389761368, "a84beaded1913e8d6119ac111f25040c8ec42e59f200dbe04c3a991cac512669"],
++      "model-00020-of-00048.safetensors": [7389761368, "038914f79cf5499da90f0bfb8e1b7761cc37d5f4dd132e2431a6d02c9fb9fdfe"],
++      "model-00021-of-00048.safetensors": [7389761368, "2ba49f59c8cec144e41370f9f820f268899d0b5cd0501e881908ca65bccd2dc2"],
++      "model-00022-of-00048.safetensors": [7389761368, "52f12cceca5e2fdd0191dfbd33b808b6c7ce844cf9351c119413c5ba3bcd28c8"],
++      "model-00023-of-00048.safetensors": [7400713088, "d6e47e8b7147c64eb6619732694dda811e1a9f8af1894977919af9522724ca31"],
++      "model-00024-of-00048.safetensors": [7389761368, "9d611d65374d37f5e02fdae14e680cb69bf55af8a8478802ac465b97c65be22b"],
++      "model-00025-of-00048.safetensors": [7389761368, "8db532a7cbb23cd4b5aa775636ca13af95b758501290fb935074348f660a29cd"],
++      "model-00026-of-00048.safetensors": [7389761368, "2d6d7261937d2a98c7398a55ed48dbf129d9b4f188aa9148e46ea9f720255115"],
++      "model-00027-of-00048.safetensors": [7395337384, "8e76de6a5cdc7ac0923526d1c1a2e6459c55bbfa692793b29cdfe07b4f9fbc52"],
++      "model-00028-of-00048.safetensors": [7389761368, "3c0e5ad6a4e8e811c1a55fd8f5b59c9fa329b241c671997c28fc7a01944d5a77"],
++      "model-00029-of-00048.safetensors": [7389761368, "392a950bcb062b89f683abc52d49a17e92c66f80cd1cb6fb92b71091da75319b"],
++      "model-00030-of-00048.safetensors": [7389761368, "0b44d1364e578fc26dc0cc86564e49a92871a51063fb7f2f3b51cb020de44ab0"],
++      "model-00031-of-00048.safetensors": [7395337384, "d3230ffc32e11c5a34505c5acaeaff642aed5c770b297695e1f7a94071d361ac"],
++      "model-00032-of-00048.safetensors": [7389761368, "96d284016ac885415859346d971c0de43bd9e7947337edfb53c34462866ef1d7"],
++      "model-00033-of-00048.safetensors": [7389761368, "313953b3b6aaa6d4c60bbcfc177dda5d8d1380c9fe72d82560ba078f55278a8d"],
++      "model-00034-of-00048.safetensors": [7389761368, "98eb27655774796bb3feadb35ec64a9849104b88c4c6ae7cabf6fc1ee317a056"],
++      "model-00035-of-00048.safetensors": [7395337384, "4a321a28c048389039e4595641fe0b1f130428c61fc8f655545afe0083d37cd9"],
++      "model-00036-of-00048.safetensors": [7389761368, "97c7910a8a14002dd941f45f6ddb2bd335eaf6fa05f4a76b2ff9285d6557b65d"],
++      "model-00037-of-00048.safetensors": [7389761368, "d37ee013b805344619536e299c73adf92df03744aa0a242f2c5465590015e5be"],
++      "model-00038-of-00048.safetensors": [7389761368, "7713bf7a78319eb1c6214b312e0a2da8cac88d77dce851d50f1113d78f8975a4"],
++      "model-00039-of-00048.safetensors": [7395337384, "658a77d47d217995b9b78612e69ee0d0e33f6c2240f4ec629fecdca3ecb03f4c"],
++      "model-00040-of-00048.safetensors": [7389761368, "6a9dbcc8d5894ba614b5e962764f45f6d0df7f14f1287b17f173d1f2cd762186"],
++      "model-00041-of-00048.safetensors": [7389761368, "458308f08ed29b34850bd6b9d10bf769620729d3725c77f7bc0c1d14e01b47cc"],
++      "model-00042-of-00048.safetensors": [7389761368, "3d283a4ed6eb2d5013bacc97c3500361926a3261957943434513304df52adfd7"],
++      "model-00043-of-00048.safetensors": [1323837624, "4ae12b941c3facf8616ce62dd45bc6868076c2aeb82106f98123ea6c5bb64182"],
++      "model-00044-of-00048.safetensors": [2652728736, "3e8ac315c2bcca3e83c5e6e25c5758a75c03732063a6ff0c1b0e24b9ff49f6e6"],
++      "model-00045-of-00048.safetensors": [2573998176, "9c73b27c4343236790008979d5e0b565f687aa64440031b9e096fed1ab8039c5"],
++      "model-00046-of-00048.safetensors": [2706402896, "1dccc19a3741972c661de734572dc7d4b899e6e99bfbdf3ae4e057c707e5b339"],
++      "model-00047-of-00048.safetensors": [101535150936, "76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5"],
++      "model-00048-of-00048.safetensors": [101537926640, "9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd"],
++      "model.safetensors.index.json": [7470294, "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8"],
++      "tokenizer.json": [6367257, "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"],
++      "tokenizer_config.json": [801, "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"]
++    }
++  },
++  "unc": {
++    "repo_id": "PhalaCloud/DeepSeek-V4.1-Flash-1017-Uncensored-LoRA",
++    "revision": "1ae3dff723bf5278a86beeb759591671cb8d9a1a",
++    "git_tree": "d582d7756aea319cc68aeff3fcc8f10bf1b14df5",
++    "files": {
++      ".gitattributes": [1519, "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"],
++      "LICENSE": [1070, "f77e71ba8380d395e78485302cc4beccab400b9a01648e2acaf26085fe65bd7f"],
++      "NOTICE": [287, "ede46df555e0f3bea4566fe4be5b88eae688bd999ac1cbb0836c0d41d905c023"],
++      "README.md": [3593, "f0319f28199d880cf4b9d7b11e6b40455ea0190f10fba804486412a98c3bed3e"],
++      "SHA256SUMS": [178, "d1de13f06342b6d9eff6e0f6c753fff48b53132ef55dc62268d27cbbd19e27ed"],
++      "adapter_config.json": [366, "81510a84f62ceec2c97652068323d1287a503e19c5ca76f3df249e121044899b"],
++      "adapter_model.safetensors": [231898808, "15775504c66d9f9759936953c2b9c8655af0222e6e7f7eb15fdc89cdd8a69638"]
++    }
++  }
++}
+diff --git a/docker/phala/v1.0.0/dsv41-models/prepare_models.py b/docker/phala/v1.0.0/dsv41-models/prepare_models.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b2da9614934f07716ef2a3b0f3c7d1b71b118bb
+--- /dev/null
++++ b/docker/phala/v1.0.0/dsv41-models/prepare_models.py
+@@ -0,0 +1,171 @@
++"""Publish the two Git-pinned model trees on a single-writer Linux model volume."""
++
++import argparse
++import fcntl
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import stat
++
++
++# Generated from `git ls-tree -r` at the two revisions in the lock after
++# `git fsck --strict`. Rows are [payload bytes, SHA-256]. For LFS blobs the
++# size and SHA-256 are taken from the authenticated pointer; other blobs are
++# hashed directly. Pinning the entire inventory also detects deleted rows.
++LOCK_SHA256 = "e3cb59693bd0b639380355c34f79c426c4ed259d87325edef8bb6e0a4c19541c"
++
++
++def inventory():
++    text = Path(__file__).with_name("models.lock.json").read_text(encoding="utf-8")
++    if hashlib.sha256(text.encode()).hexdigest() != LOCK_SHA256:
++        raise ValueError("model inventory digest mismatch")
++    return json.loads(text)
++
++
++def directory(path, device):
++    info = path.lstat()
++    if not stat.S_ISDIR(info.st_mode) or info.st_dev != device:
++        raise ValueError(f"expected local directory: {path}")
++
++
++def regular(path, device):
++    info = path.lstat()
++    if not stat.S_ISREG(info.st_mode) or info.st_dev != device or info.st_nlink != 1:
++        raise ValueError(f"expected private regular file: {path}")
++    return info
++
++
++def contents(path, device):
++    """Walk without following symlinks, accepting only local payload files and dirs."""
++    directory(path, device)
++    for entry in path.iterdir():
++        if stat.S_ISDIR(entry.lstat().st_mode):
++            directory(entry, device)
++            yield entry, True
++            yield from contents(entry, device)
++        else:
++            regular(entry, device)
++            yield entry, False
++
++
++def verify(path, spec, device):
++    size, digest = spec
++    if regular(path, device).st_size != size:
++        raise ValueError(f"size mismatch: {path}")
++    with path.open("rb") as stream:
++        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
++            raise ValueError(f"SHA-256 mismatch: {path}")
++
++
++def hub_download(repo_id, revision, filename, destination):
++    # Import after selecting volume-local Hub and Xet caches. Cached published
++    # models need no network and do not even initialize the Hub client.
++    from huggingface_hub import hf_hub_download
++
++    path = hf_hub_download(
++        repo_id=repo_id, revision=revision, filename=filename,
++        local_dir=destination, token=False,
++    )
++    return Path(path)
++
++
++def check_entries(target, files, device):
++    directories = {target}
++    for name in files:
++        if "\\" in name or any(p in ("", ".", "..") for p in name.split("/")):
++            raise ValueError(f"unsafe inventory path: {name!r}")
++        directories.update(target / p for p in Path(name).parents)
++
++    for path, is_dir in contents(target, device):
++        listed = path in directories if is_dir else path.relative_to(target).as_posix() in files
++        if not listed:
++            raise ValueError(f"unlisted model entry: {path}")
++    return directories
++
++
++def verify_published(target, model, device):
++    files = model["files"]
++    check_entries(target, files, device)
++    for name, spec in files.items():
++        path = target / name
++        if not path.exists():
++            raise ValueError(f"missing published model file: {path}")
++        verify(path, spec, device)
++
++
++def prepare_tree(target, model, scratch, device, download):
++    files = model["files"]
++    target.mkdir(mode=0o700, exist_ok=True)
++    directories = check_entries(target, files, device)
++
++    for name, spec in files.items():
++        dest = target / name
++        if dest.exists():
++            verify(dest, spec, device)
++        else:
++            dest.parent.mkdir(parents=True, exist_ok=True)
++            fetched = download(model["repo_id"], model["revision"], name, scratch)
++            if fetched != scratch / name or fetched.resolve(strict=True) != fetched:
++                raise ValueError(f"unexpected download path: {fetched}")
++            verify(fetched, spec, device)
++            fetched.replace(dest)
++        dest.chmod(0o444)
++    for path in directories:
++        path.chmod(0o555)
++
++
++def prepare(root, models, download=hub_download, *, verify_only=False):
++    root = root.absolute()
++    if root.resolve(strict=True) != root:
++        raise ValueError(f"expected model volume without symlinks: {root}")
++    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++    try:
++        fcntl.flock(fd, fcntl.LOCK_SH if verify_only else fcntl.LOCK_EX)
++        device = os.fstat(fd).st_dev
++        names = ("base", "unc")
++        if verify_only:
++            for name in names:
++                verify_published(root / name, models[name], device)
++            return
++
++        scratch = root / ".hf-download"
++        if os.path.lexists(scratch):
++            # A killed transfer may leave partial Hub data. Never pass untrusted
++            # download metadata from a previous boot into the Hub client.
++            for _ in contents(scratch, device):
++                pass
++            shutil.rmtree(scratch)
++        scratch.mkdir(mode=0o700)
++        os.environ.update(HF_HOME=str(scratch / "hub-home"),
++                          HF_HUB_CACHE=str(scratch / "hub-cache"),
++                          HF_XET_CACHE=str(scratch / "xet-cache"),
++                          HF_ASSETS_CACHE=str(scratch / "assets-cache"))
++        try:
++            pending = []
++            for name in names:
++                final = root / name
++                if os.path.lexists(final):
++                    verify_published(final, models[name], device)
++                else:
++                    target = root / (".staging-" + name)
++                    prepare_tree(target, models[name], scratch / name, device, download)
++                    pending.append((target, final))
++            # Both trees have passed verification. A crash between the renames
++            # exposes only a complete tree; the service waits for successful exit.
++            for target, final in pending:
++                target.rename(final)
++        finally:
++            shutil.rmtree(scratch)
++    finally:
++        os.close(fd)
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--model-dir", type=Path, required=True)
++    parser.add_argument("--verify-only", action="store_true",
++                        help="verify both published models on a read-only volume")
++    args = parser.parse_args()
++    prepare(args.model_dir, inventory(), verify_only=args.verify_only)
+diff --git a/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py b/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bc736a0d6e1853b3712c7bbe1015ec095be3f1d
+--- /dev/null
++++ b/docker/phala/v1.0.0/dsv41-models/test_prepare_models.py
+@@ -0,0 +1,110 @@
++import hashlib
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from prepare_models import inventory, prepare
++
++
++class PrepareModelsTest(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name).resolve()
++        env = patch.dict(os.environ)
++        env.start()
++        self.addCleanup(env.stop)
++        self.files = {"base": {"processor/code.py": b"source", "weights": b"weights"},
++                      "unc": {"adapter": b"adapter"}}
++        self.models = {
++            key: {"repo_id": key, "revision": key + "-revision", "files": {
++                name: (len(data), hashlib.sha256(data).hexdigest()) for name, data in files.items()
++            }} for key, files in self.files.items()
++        }
++        self.downloaded = []
++
++    def transfer(self, repo_id, revision, name, destination):
++        self.assertEqual(revision, self.models[repo_id]["revision"])
++        self.assertTrue(destination.is_relative_to(self.root))
++        self.downloaded.append((repo_id, name))
++        path = destination / name
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_bytes(self.files[repo_id][name])
++        return path
++
++    def run_prepare(self):
++        prepare(self.root, self.models, self.transfer)
++
++    def test_release_inventory(self):
++        models = inventory()
++        self.assertEqual(len(models["base"]["files"]), 84)
++        self.assertEqual(len(models["unc"]["files"]), 7)
++        for i in range(1, 49):
++            self.assertIn(f"model-{i:05}-of-00048.safetensors", models["base"]["files"])
++
++    def test_bad_adapter_gates_publication_and_retry_reuses_verified_shards(self):
++        self.files["unc"]["adapter"] = b"corrupt"
++        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
++            self.run_prepare()
++        self.assertFalse((self.root / "base").exists())
++        self.assertFalse((self.root / "unc").exists())
++        self.files["unc"]["adapter"] = b"adapter"
++        self.downloaded.clear()
++        self.run_prepare()
++        self.assertEqual(self.downloaded, [("unc", "adapter")])
++        self.assertEqual((self.root / "base/processor/code.py").stat().st_mode & 0o777, 0o444)
++        self.assertEqual((self.root / "unc").stat().st_mode & 0o777, 0o555)
++        self.assertEqual((self.root / "unc/adapter").read_bytes(), b"adapter")
++        self.downloaded.clear()
++        self.run_prepare()
++        self.assertEqual(self.downloaded, [])
++        weights = self.root / "base/weights"
++        weights.chmod(0o644)
++        weights.write_bytes(b"corrupt")
++        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
++            self.run_prepare()
++        self.assertEqual(self.downloaded, [])
++
++    def test_verify_only_is_read_only_and_rejects_extra_or_missing_files(self):
++        self.run_prepare()
++        self.downloaded.clear()
++        self.root.chmod(0o555)
++        paths = [self.root, *self.root.rglob("*")]
++        before = {p: p.stat().st_ctime_ns for p in paths}
++        prepare(self.root, self.models, self.transfer, verify_only=True)
++        self.assertEqual(before, {p: p.stat().st_ctime_ns for p in paths})
++        base = self.root / "base"
++        base.chmod(0o755)
++        extra = base / "unlisted.py"
++        extra.touch()
++        with self.assertRaisesRegex(ValueError, "unlisted model entry"):
++            prepare(self.root, self.models, self.transfer, verify_only=True)
++        extra.unlink()
++        (base / "weights").unlink()
++        with self.assertRaisesRegex(ValueError, "missing published model file"):
++            prepare(self.root, self.models, self.transfer, verify_only=True)
++        self.assertEqual(self.downloaded, [])
++
++    def test_rejects_escape_in_inventory_and_links_in_staging(self):
++        self.models["base"]["files"]["../escaped"] = (0, "0" * 64)
++        with self.assertRaisesRegex(ValueError, "unsafe inventory path"):
++            self.run_prepare()
++        del self.models["base"]["files"]["../escaped"]
++        stage = self.root / ".staging-base"
++        stage.mkdir(exist_ok=True)
++        (stage / "processor").symlink_to(self.root, target_is_directory=True)
++        with self.assertRaisesRegex(ValueError, "regular file"):
++            self.run_prepare()
++        (stage / "processor").unlink()
++        outside = self.root / "other-file"
++        outside.write_bytes(b"weights")
++        (stage / "weights").hardlink_to(outside)
++        with self.assertRaisesRegex(ValueError, "regular file"):
++            self.run_prepare()
++        self.assertEqual(self.downloaded, [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/docker/phala/v1.0.0/image.py b/docker/phala/v1.0.0/image.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..32684cdbd6d44ead35e39ba5818786d2ddb025ae
+--- /dev/null
++++ b/docker/phala/v1.0.0/image.py
+@@ -0,0 +1,117 @@
++"""Build the DeepSeek v1.0.0 image exclusively from a pinned base and Git blobs."""
++
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import subprocess
++
++
++UPSTREAM = "168f85b3a1d85935da845cef2dd7fdd777329db1"
++BASE_DIGEST = "sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475"
++BASE = f"docker.io/lmsysorg/sglang@{BASE_DIGEST}"
++BASE_CONFIG = "sha256:e21b633654406e021e6c9af832ccd5a6b2b07ea083f2b1b1e11c3a59ccbf1b4d"
++TAG = "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1"
++RECIPE = "docker/phala/v1.0.0"
++HELPER = f"{RECIPE}/dsv41-models"
++ROOT = "/sgl-workspace/sglang"
++BUILD_FILES = {
++    ".github/workflows/phala-source-check.yml",
++    *(f"{RECIPE}/{p}" for p in ("image.py", "qualify.sh", "review.sh", "promote.py")),
++    *(f"{HELPER}/{p}" for p in ("models.lock.json", "prepare_models.py", "test_prepare_models.py")),
++}
++
++
++def git(*args):
++    return subprocess.check_output(["git", *args])
++
++
++def labels(revision):
++    return {
++        "org.opencontainers.image.source": "https://github.com/Phala-Network/sglang",
++        "org.opencontainers.image.revision": revision,
++        "org.opencontainers.image.version": TAG,
++        "org.opencontainers.image.base.name": "docker.io/lmsysorg/sglang:v1.0.0",
++        "org.opencontainers.image.base.digest": BASE_DIGEST,
++    }
++
++
++def sources(revision):
++    git("merge-base", "--is-ancestor", UPSTREAM, revision)
++    diff = git("diff", "--no-ext-diff", "--ignore-submodules=none", "--no-renames",
++               "--raw", "--no-abbrev", "-z", UPSTREAM, revision)
++    fields = diff.decode().split("\0")[:-1]
++    files = {}
++    caches = set()
++    for change, path in zip(fields[::2], fields[1::2], strict=True):
++        if path in BUILD_FILES or path.startswith(("test/", "docs/")) or path == "README.md":
++            continue
++        old_mode, mode, _, blob, status = change.removeprefix(":").split()
++        if not (re.fullmatch(r"python/sglang/(?:[\w]+/)*[\w]+\.py", path)
++                and status in {"A", "M"} and mode == "100644"
++                and old_mode in {"000000", "100644"}):
++            raise ValueError(f"Uncovered runtime/build diff {change} {path}. Extend the recipe first.")
++        target = f"{ROOT}/{path}"
++        files[target] = git("cat-file", "blob", blob)
++        caches.add(target.rsplit("/", 1)[0] + "/__pycache__")
++    if not files:
++        raise ValueError("Empty engine overlay")
++    for name in ("prepare_models.py", "models.lock.json"):
++        files[f"/opt/phala/dsv41/{name}"] = git("show", f"{revision}:{HELPER}/{name}")
++    return files, sorted(caches)
++
++
++def context(revision, directory, files, caches):
++    for target, data in files.items():
++        out = directory / "rootfs" / target.lstrip("/")
++        out.parent.mkdir(parents=True, exist_ok=True)
++        out.write_bytes(data)
++        out.chmod(0o644)
++    dockerfile = [f"FROM {BASE}", "RUN rm -rf " + " ".join(caches), "COPY rootfs/ /"]
++    dockerfile.extend(f"LABEL {k}={json.dumps(v)}" for k, v in labels(revision).items())
++    (directory / "Dockerfile").write_text("\n".join(dockerfile) + "\n")
++    epoch = int(git("show", "-s", "--format=%ct", revision))
++    for path in directory.rglob("*"):
++        os.utime(path, (epoch, epoch))
++
++
++def verify(revision, image, files):
++    base, result = json.loads(subprocess.check_output(["docker", "image", "inspect", BASE, image]))
++    # Docker's image ID is the config digest on the classic store and the
++    # manifest digest on the containerd store. Both identify this vendor image.
++    assert base["Id"] in (BASE_CONFIG, BASE_DIGEST)
++    assert any(ref.endswith("@" + BASE_DIGEST) for ref in base["RepoDigests"])
++    assert base["Config"]["Labels"]["ai.sglang.build.commit"] == UPSTREAM
++    assert base["Config"]["Labels"]["ai.sglang.image.tag"] == "lmsysorg/sglang:v1.0.0"
++    assert "CUDA_VERSION=13.0.3" in base["Config"]["Env"]
++    expected = base["Config"]
++    expected["Labels"].update(labels(revision))
++    assert result["Config"] == expected and (result["Os"], result["Architecture"]) == ("linux", "amd64")
++    layers = base["RootFS"]["Layers"]
++    assert result["RootFS"]["Layers"][:len(layers)] == layers
++    sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {target}\n" for target, data in sorted(files.items()))
++    subprocess.run(["docker", "run", "--rm", "-i", "--pull=never", "--network=none", "--entrypoint",
++                    "sha256sum", image, "--strict", "-c", "-"], text=True, input=sums, check=True)
++    print(json.dumps({"vendor_manifest": BASE_DIGEST, "vendor_config": BASE_CONFIG,
++                      "upstream_commit": UPSTREAM, "local_image_id": result["Id"], "labels": result["Config"]["Labels"],
++                      "verified_installed_files": sorted(files)}, indent=2))
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    commands = parser.add_subparsers(dest="command", required=True)
++    commands.add_parser("base")
++    commands.add_parser("context").add_argument("directory", type=Path)
++    commands.add_parser("verify").add_argument("image")
++    args = parser.parse_args()
++    if args.command == "base":
++        print(BASE)
++    else:
++        revision = git("rev-parse", "HEAD^{commit}").decode().strip()
++        files, caches = sources(revision)
++        if args.command == "context":
++            context(revision, args.directory, files, caches)
++        else:
++            verify(revision, args.image, files)
+diff --git a/docker/phala/v1.0.0/promote.py b/docker/phala/v1.0.0/promote.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..257515537d22aa6ed46bf4a16bc63e0ff0a0401b
+--- /dev/null
++++ b/docker/phala/v1.0.0/promote.py
+@@ -0,0 +1,58 @@
++"""Give the qualified GHCR manifest the Git release tag and read it back."""
++
++import base64
++import hashlib
++import json
++import os
++import re
++import sys
++from urllib.error import HTTPError
++from urllib.request import Request, urlopen
++
++from image import TAG
++
++
++repo = "phala-network/sglang"
++registry = "https://ghcr.io"
++digest = sys.argv[1]
++if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or os.environ["GITHUB_REF"] != f"refs/tags/{TAG}":
++    raise ValueError("Expected the release tag and a full manifest digest")
++auth = f"{os.environ['GITHUB_ACTOR']}:{os.environ['GH_TOKEN']}".encode()
++request = Request(f"{registry}/token?service=ghcr.io&scope=repository:{repo}:pull,push",
++                  headers={"Authorization": "Basic " + base64.b64encode(auth).decode()})
++with urlopen(request, timeout=30) as response:
++    token = json.load(response)["token"]
++headers = {"Authorization": f"Bearer {token}", "Accept": ", ".join((
++    "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json",
++    "application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"))}
++url = f"{registry}/v2/{repo}/manifests/"
++
++
++def manifest(ref):
++    with urlopen(Request(url + ref, headers=headers), timeout=30) as response:
++        data = response.read()
++        observed = "sha256:" + hashlib.sha256(data).hexdigest()
++        if response.headers["Docker-Content-Digest"] != observed:
++            raise ValueError("Registry returned a mismatched manifest digest")
++        return observed, data, response.headers.get_content_type()
++
++
++observed, data, media_type = manifest(digest)
++if observed != digest or media_type not in ("application/vnd.oci.image.manifest.v1+json",
++                                           "application/vnd.docker.distribution.manifest.v2+json"):
++    raise ValueError("Expected the verified single-platform manifest")
++try:
++    existing = manifest(TAG)[0]
++except HTTPError as err:
++    if err.code != 404 or not any(e["code"] == "MANIFEST_UNKNOWN" for e in json.load(err)["errors"]):
++        raise
++    request = Request(url + TAG, data=data, method="PUT", headers={**headers, "Content-Type": media_type})
++    with urlopen(request, timeout=30) as response:
++        if response.status != 201 or response.headers["Docker-Content-Digest"] != digest:
++            raise ValueError("GHCR did not confirm publication of the verified manifest")
++else:
++    if existing != digest:
++        raise ValueError(f"Refusing to replace {TAG}@{existing} with {digest}")
++if manifest(TAG)[0] != digest:
++    raise ValueError("GHCR release tag does not resolve to the qualified image")
++print(f"ghcr.io/{repo}:{TAG}@{digest}")
+diff --git a/docker/phala/v1.0.0/qualify.sh b/docker/phala/v1.0.0/qualify.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..3562c40c238a78d355c379ceb846ac4d71524629
+--- /dev/null
++++ b/docker/phala/v1.0.0/qualify.sh
+@@ -0,0 +1,120 @@
++#!/usr/bin/env bash
++# Run from a committed checkout with Docker on Linux/amd64. An already pulled
++# official base is sufficient for the local build. Release CI supplies the
++# digest reference of the image built by the same Git-object context recipe.
++set -euo pipefail
++recipe=docker/phala/v1.0.0
++rev=$(git rev-parse 'HEAD^{commit}')
++base=$(python3 "$recipe/image.py" base)
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' EXIT
++summary=${GITHUB_STEP_SUMMARY:-/dev/null}
++docker image inspect "$base" >/dev/null 2>&1 || docker pull --platform linux/amd64 "$base"
++if (( $# == 0 )); then
++  mkdir "$tmp/context"
++  python3 "$recipe/image.py" context "$tmp/context"
++  docker build --platform linux/amd64 --network=none --pull=false \
++    --build-arg "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" --iidfile "$tmp/iid" "$tmp/context"
++  image=$(cat "$tmp/iid")
++else
++  [[ $# == 1 && $1 =~ ^ghcr\.io/phala-network/sglang@sha256:[a-f0-9]{64}$ ]]
++  image=$1
++fi
++python3 "$recipe/image.py" verify "$image" | tee -a "$summary"
++run=(docker run --rm --runtime=runc --network=none --pull=never --cpus=2 --memory=6g --pids-limit=384
++     -e NVIDIA_VISIBLE_DEVICES=none -e PYTHONDONTWRITEBYTECODE=1 -e HF_HUB_OFFLINE=1)
++"${run[@]}" --entrypoint python "$base" -c '
++from importlib.metadata import version
++assert version("sglang") == "1.0.0"
++print("Official vendor base installed SGLang", version("sglang"))' | tee -a "$summary"
++"${run[@]}" --entrypoint hf "$image" download --help >/dev/null
++"${run[@]}" --entrypoint sglang "$image" serve --help >/dev/null
++"${run[@]}" -e SGLANG_HICACHE_CUDA_HOST_ALLOC=1 -i --entrypoint python "$image" - <<'PY' | tee -a "$summary"
++import argparse
++from importlib.metadata import version
++from pathlib import Path
++import sys
++import torch
++import sglang
++from sglang.srt.server_args import ServerArgs
++from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS, HostTensorAllocator, device_uses_allocator
++
++assert sys.version_info[:2] == (3, 12) and sys.prefix == '/opt/sglang'
++assert Path(sglang.__file__).parent == Path('/sgl-workspace/sglang/python/sglang')
++assert version('sglang') == '1.0.0' and torch.__version__.split('+')[0] == '2.14.1'
++assert torch.version.cuda == '13.0'
++allocator = HostTensorAllocator()
++assert not device_uses_allocator('cuda:0', allocator)
++host = ALLOC_MEMORY_FUNCS['cuda']((8,), torch.uint8, 'cpu', False, allocator)
++assert host.device.type == 'cpu' and host.numel() == 8
++print('SGLANG_HICACHE_CUDA_HOST_ALLOC=1 selected PyTorch host storage for CUDA; allocated eight CPU bytes.')
++parser = argparse.ArgumentParser(allow_abbrev=False)
++ServerArgs.add_cli_args(parser)
++args = parser.parse_args([
++    '--model-path', '/models/base', '--trust-remote-code', '--served-model-name', 'deepseek/deepseek-v4.1-flash-1017',
++    '--host', '0.0.0.0', '--port', '30000', '--tp-size', '2', '--ep-size', '2',
++    '--engram-config', '{"placement":"cpu_private"}', '--enable-hierarchical-cache', '--hicache-host-memory-mode', 'cache',
++    '--hicache-ratio', '0.25', '--hicache-mem-layout', 'page_first_direct', '--hicache-io-backend', 'direct',
++    '--hicache-write-policy', 'write_through_selective', '--no-enable-decoder-swa-bounded-replay',
++    '--mem-fraction-static', '0.75', '--context-length', '1048576', '--chunked-prefill-size', '8192',
++    '--max-prefill-tokens', '8192', '--max-running-requests', '64', '--swa-prefix-tails', '2048',
++    '--schedule-policy', 'hrrn', '--enable-priority-scheduling', '--disable-priority-preemption', '--default-priority-value', '1',
++    '--cuda-graph-backend-decode', 'full', '--cuda-graph-backend-prefill', 'disabled', '--cuda-graph-max-bs-decode', '64',
++    '--speculative-algorithm', 'DSPARK', '--speculative-dspark-block-size', '5', '--tokenizer-worker-num', '4',
++    '--enable-dynamic-batch-tokenizer', '--enable-request-time-stats-logging', '--reasoning-parser', 'auto', '--tool-call-parser', 'auto',
++    '--default-chat-template-kwargs', '{"thinking":true}', '--enable-strict-thinking', '--stream-response-default-include-usage',
++    '--limit-mm-data-per-request', '{"image":512}', '--media-url-max-file-size-mb', '32', '--enable-lora', '--lora-backend', 'triton',
++    '--lora-paths', 'unc=/adapters/unc', '--max-lora-rank', '45', '--max-loras-per-batch', '2', '--enable-metrics',
++    '--enable-cache-report', '--uvicorn-access-log-exclude-prefixes', '/metrics', '/health', '/ready',
++])
++assert args.tp_size == args.ep_size == 2
++print(f'Parsed Fast serve arguments in SGLang {version("sglang")} ({sglang.__file__}), '
++      f'Python {sys.version.split()[0]} ({sys.executable}), torch {torch.__version__}, CUDA {torch.version.cuda}.')
++PY
++# Mount only Git-exported tests. Runtime imports must come from the image.
++unit=test/registered/unit
++cpu_files=(layers/test_engram_private.py layers/test_engram_history.py layers/test_engram_group_shards.py
++           models/test_deepseek_v4_lora_targets.py models/test_deepseek_v41_cp_bounded_replay.py)
++files=("${cpu_files[@]}" mem_cache/test_hicache_host_register.py mem_cache/test_hicache_auto_size.py
++       spec/test_dspark_accept_tail.py speculative/test_dspark_engram_commit_in_graph.py
++       mem_cache/unified_radix_cache/test_unified_radix_cache_core.py entrypoints/openai/test_protocol.py
++       entrypoints/openai/test_serving_deepseek_recipe.py parser/test_deepseek_recipe_renderer.py
++       function_call/test_deepseekv41_detector.py entrypoints/test_ready.py managers/test_tokenizer_manager_rid_cleanup.py
++       multimodal/test_base_processor_bad_input.py observability/test_req_time_stats.py server_args/test_server_args.py)
++git archive "$rev" "${files[@]/#/$unit/}" "$recipe/dsv41-models/test_prepare_models.py" | tar -x -C "$tmp"
++model=deepseek-ai/DeepSeek-V4.1-Flash-1017
++tokenizer_rev=1bae0e1088993b9b82de08f59de5be5a34e42170
++tokenizer="$tmp/hub/models--${model/\//--}/snapshots/$tokenizer_rev/tokenizer.json"
++mkdir -p "$(dirname "$tokenizer")"
++curl --fail --silent --show-error --location "https://huggingface.co/$model/resolve/$tokenizer_rev/tokenizer.json" -o "$tokenizer"
++printf '%s  %s\n' c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b "$tokenizer" | sha256sum --check --status
++tests=("${run[@]}" -e SGLANG_USE_CPU_ENGINE=1 -v "$tmp/$unit:/checks:ro" -v "$tmp/hub:/fixtures/hub:ro"
++       -e HF_HUB_CACHE=/fixtures/hub -w /checks --entrypoint python "$image" -m pytest -q -rs -p no:cacheprovider)
++"${tests[@]}" "${cpu_files[@]}" \
++  entrypoints/test_ready.py::TestHealthProbeCleanup \
++  managers/test_tokenizer_manager_rid_cleanup.py::TestChatDisconnectAbort \
++  managers/test_tokenizer_manager_rid_cleanup.py::TestChatStreamDisconnect \
++  multimodal/test_base_processor_bad_input.py \
++  observability/test_req_time_stats.py::TestSchedulerRequestDiagnostics \
++  server_args/test_server_args.py::TestAccessKeyRedaction \
++  entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_openrouter_reasoning_visibility_precedence \
++  entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_preserves_answer_and_usage \
++  entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_hidden_reasoning_requires_separate_reasoning \
++  speculative/test_dspark_engram_commit_in_graph.py::test_engram_history_fused_accept_tail_matches_unfused \
++  speculative/test_dspark_engram_commit_in_graph.py::test_folds_engram_commit_only_under_capture \
++  entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_openrouter_reasoning_toggle_preserves_explicit_false \
++  entrypoints/openai/test_protocol.py::TestChatCompletionRequest::test_chat_completion_json_format \
++  entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_reasoning_controls_override_deployment_default \
++  entrypoints/openai/test_serving_deepseek_recipe.py::TestHandlerRequestSemantics::test_streamed_tool_call \
++  parser/test_deepseek_recipe_renderer.py::TestPreNormalize::test_tool_choice_renders_as_auto \
++  function_call/test_deepseekv41_detector.py::TestDeepSeekV41ConstrainedDecoding \
++  function_call/test_deepseekv41_detector.py::TestDeepSeekV41ParameterGrammar::test_parallel_and_named_choice_limit_calls \
++  mem_cache/test_hicache_auto_size.py::TestHiCacheAutoSize::test_explicit_ratio_books_v4_pools_against_one_tp_rank_share \
++  spec/test_dspark_accept_tail.py::TestAcceptTailParity::test_graph_accept_matches_eager_greedy
++"${tests[@]}" mem_cache/test_hicache_host_register.py -k cuda_host_alloc
++"${tests[@]}" mem_cache/test_hicache_host_register.py -k 'non_userptr or registration_failure'
++printf 'B300 qualification is separate: `test_v4_cuda_host_alloc_views_survive_pool_destroy` requires CUDA.\n' >> "$summary"
++"${tests[@]}" mem_cache/unified_radix_cache/test_unified_radix_cache_core.py -k 'swa_branch_checkpoint_keeps'
++"${run[@]}" -v "$tmp/$recipe/dsv41-models/test_prepare_models.py:/opt/phala/dsv41/test_prepare_models.py:ro" \
++  -w /opt/phala/dsv41 --entrypoint python "$image" -m unittest -v test_prepare_models
++printf 'Installed image `%s` passed Linux CPU qualification for `%s`.\n' "$image" "$rev" | tee -a "$summary"
+diff --git a/docker/phala/v1.0.0/review.sh b/docker/phala/v1.0.0/review.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..947e3978789d885efb4378bf65951985e0484cd8
+--- /dev/null
++++ b/docker/phala/v1.0.0/review.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++set -euo pipefail
++maintenance=codex/sglang-v1.0.0-maintenance
++[[ $(git rev-parse 'HEAD^{commit}') == "$GITHUB_SHA" ]]
++git fetch --no-tags origin "$GITHUB_REF" "refs/heads/$maintenance:refs/remotes/origin/$maintenance"
++[[ $(git rev-parse 'FETCH_HEAD^{commit}') == "$GITHUB_SHA" ]]
++git merge-base --is-ancestor 168f85b3a1d85935da845cef2dd7fdd777329db1 "$GITHUB_SHA"
++git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$maintenance"
++# Tie the tag to the merged PR. GitHub applies the maintenance branch's
++# configured approval rules at merge time.
++pr=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
++  jq -er --arg sha "$GITHUB_SHA" --arg base "$maintenance" --arg repo "$GITHUB_REPOSITORY" '
++    [ .[][] | select(.merged_at and .base.repo.full_name == $repo and .base.ref == $base and .merge_commit_sha == $sha) ] |
++    select(length == 1) | .[0]')
++number=$(jq -r '.number' <<<"$pr")
++decision=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json reviewDecision --jq '.reviewDecision // ""')
++case "$decision" in
++  ''|APPROVED) ;;
++  *) printf 'PR #%s review state: %s\n' "$number" "$decision" >&2; exit 1 ;;
++esac
++printf 'Maintenance PR #%s, branch `%s`, tagged commit `%s`\n' "$number" "$maintenance" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,2630 @@
+diff --git a/docs/docs/advanced_features/engram.mdx b/docs/docs/advanced_features/engram.mdx
+index dea2ded1736af312f0577762016a68db9ce00085..fda27daee92328f01e0e7b05ce75044b18e6d573 100644
+--- a/docs/docs/advanced_features/engram.mdx
++++ b/docs/docs/advanced_features/engram.mdx
+@@ -19,7 +19,7 @@ defaults:
+ 
+ | Key | Question | Values |
+ |---|---|---|
+-| `placement` | Where do the rows live? | `gpu` (default): device memory. `cpu`: pinned host memory, which the GPU reads in place; the HBM goes to the KV cache. |
++| `placement` | Where do the rows live? | `gpu` (default): device memory. `cpu`: pinned host memory, which the GPU reads in place. `cpu_private`: private host memory. The CPU gathers the selected rows and copies them to the GPU. |
+ | `replication` | How many copies are there? | `none` (default): one table, its rows split across the TP group. `per_node`: each node holds the whole table, mapped by all of its ranks. `group_shards`: one table split across the GPUs of several servers (for example every prefill server of a disaggregated deployment), in their GPU or host memory (`placement`); each rank reads its tokens' rows in place. |
+ | `lookup` | How does a rank get rows another rank holds? Only with `replication` `none`; `group_shards` always reads in place. | `auto` (default): `peer_read` for GPU tables whose TP group is one NVLink domain, otherwise a collective SGLang picks for each step. `all_reduce`, `reduce_scatter`, `all_to_all`: that collective (see below). `peer_read`: each rank reads its tokens' rows straight from the owning GPU's shard over NVLink, with no collective. |
+ 
+@@ -93,6 +93,12 @@ all-reduce.
+ - **`placement` `cpu`**: host RAM for the whole table across the node's ranks, and a longer load.
+   With `replication` `none`, each rank maps its shard with 2 MiB transparent huge pages and logs
+   the coverage it got; without them, lookups are several times slower.
++- **`placement` `cpu_private`** supports CUDA confidential computing. Each TP rank holds its own
++  shard in unregistered host memory. At TP2, both ranks together hold one copy of each table.
++  Use `--engram-config '{"placement":"cpu_private"}'` with ordinary TP attention and hash columns
++  evenly divisible by TP size. The scheduler can stage extend rows ahead of time. Decode and
++  target verify stage their rows before CUDA graph replay. Use eager or breakable prefill.
++  Each rank dequantizes its columns on the GPU and the TP group combines them with an all-reduce.
+ - **`replication` `per_node`**: one shared memory file per TP group, which the other ranks open
+   through `/proc`. The TP group must sit on one node (`--nnodes 1`) and the ranks must share a PID
+   namespace. This mapping usually gets no huge pages unless shmem transparent huge pages are on.
+diff --git a/docs/docs/advanced_features/hicache_best_practices.mdx b/docs/docs/advanced_features/hicache_best_practices.mdx
+index 262ba21aeedd3919db4e24642f6a9fd73da35a30..ea80cd14c8deb53acf563a2c2ae3c9de7cc27bd6 100644
+--- a/docs/docs/advanced_features/hicache_best_practices.mdx
++++ b/docs/docs/advanced_features/hicache_best_practices.mdx
+@@ -31,6 +31,12 @@ Notes:
+ - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
+ - Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
+ 
++### CUDA confidential computing
++
++Set `SGLANG_HICACHE_CUDA_HOST_ALLOC=1` before starting SGLang to allocate native CUDA HiCache host tensors with PyTorch. Keep PyTorch's `pinned_use_cuda_host_register` at its default (`False`) so pinned allocations use `cudaHostAlloc`. PyTorch manages their lifetime, including views held by in-flight transfers. This option uses ordinary host RAM. Storage-specific allocators such as `shm` continue to own their buffers.
++
++For a DeepSeek V4 L1/L2 deployment, leave `--hicache-storage-backend` unset. A smaller L2 can use `--hicache-host-memory-mode cache --hicache-ratio 0.25 --hicache-io-backend direct --hicache-mem-layout page_first_direct --hicache-write-policy write_through_selective`. An explicit ratio fixes the requested capacity. At startup, each rank takes a snapshot of its host memory share before any rank starts allocating host pools. V4 paged and state pools charge their mappings against the same share. Leave headroom for rounding in PyTorch's pinned allocator and for other workloads.
++
+ ## Key Configurations with Storage Backends Enabled
+ 
+ ### Host Pool Sizing
+diff --git a/docs/docs/advanced_features/hicache_design.mdx b/docs/docs/advanced_features/hicache_design.mdx
+index 9e9c171fdcd183bf6ee3fd9cf5b6bb7c3ebe9ed3..7ab043a8bcf9ff5bfed2ebce2219fc07b78fe54a 100644
+--- a/docs/docs/advanced_features/hicache_design.mdx
++++ b/docs/docs/advanced_features/hicache_design.mdx
+@@ -190,9 +190,9 @@ The startup handshake and `GET /get_hicache_l3_cache_layout` use the same layout
+ 
+ - **`--enable-hierarchical-cache`**: Enable hierarchical cache functionality. This is required to use HiCache.
+ 
+-- **`--hicache-ratio HICACHE_RATIO`**: The ratio of the size of host KV cache memory pool to the size of device pool. For example, a value of 2 means the host memory pool is twice as large as the device memory pool. The value of this parameter must be greater than 1, as the current implementation requires the host memory allocated for the KV cache to be larger than the device memory allocated for the KV cache.
++- **`--hicache-ratio HICACHE_RATIO`**: The ratio of the size of the host KV cache pool to that of the device pool. For example, a value of 2 requests twice the device capacity. DeepSeek V4 can use a ratio below 1 for a smaller L2 cache.
+ 
+-- **`--hicache-size HICACHE_SIZE`**: The size of host KV cache memory pool in gigabytes. This parameter overrides `hicache-ratio` if set. For example, `--hicache-size 30` allocates 30GB (1GB = 1e9 bytes) for the host memory pool **for each rank**. If there are 8 ranks, then the total memory size is 240GB. Just like `hicache-ratio`, the value of this parameter must be larger than the size of device memory allocated for KV cache.
++- **`--hicache-size HICACHE_SIZE`**: The size of the host KV cache pool in gigabytes. This parameter overrides `--hicache-ratio` if set. For example, `--hicache-size 30` requests 30 GB (1 GB = 1e9 bytes) **per rank**. Eight ranks request 240 GB in total.
+ 
+ **Note**: `--hicache-ratio` and `--hicache-size` are two critical parameters. In general, a larger HiCache size leads to a higher cache hit rate, which improves prefill performance. However, the relationship between cache size and hit rate is not linear. Once most reusable KV data—especially hot tokens—are already cached, further increasing the size may yield only marginal performance gains. Users can set these parameters based on their workload characteristics and performance requirements.
+ 
+diff --git a/docs/docs/advanced_features/server_arguments.mdx b/docs/docs/advanced_features/server_arguments.mdx
+index 521c4f8068dc42a0473219f1d34c0ffdf5849306..c4713e39fdf621806ec1e3b7cdc937391e6ccb68 100644
+--- a/docs/docs/advanced_features/server_arguments.mdx
++++ b/docs/docs/advanced_features/server_arguments.mdx
+@@ -2531,7 +2531,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
+     </tr>
+         <tr>
+       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--engram-config`</td>
+-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where the DeepSeek-V4.1 Engram tables live, as a JSON object; omitted keys keep their defaults. `placement`: `gpu` (default) or `cpu` (pinned host memory, leaving the HBM to the KV cache). `replication`: `none` (default; one table split across the TP group) or `per_node` (each node holds the whole table; needs `cpu` and one node). `lookup`, with `replication` `none`: `auto` (default; SGLang picks the collective), `all_reduce`, `reduce_scatter`, `all_to_all`, or `peer_read` (read rows from the owning GPU's shard; needs `gpu` and CUDA). See [Engram tables](./engram).</td>
++      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where the DeepSeek-V4.1 Engram tables live, as JSON. `placement` accepts `gpu` (default), `cpu` (pinned host memory), or `cpu_private` (rank-local unregistered host memory with staged TP all-reduce). `replication` accepts `none` (default), `per_node`, or `group_shards`. `lookup` accepts `auto` (default), `all_reduce`, `reduce_scatter`, `all_to_all`, or `peer_read`. See [Engram tables](./engram) for supported combinations.</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON object</td>
+     </tr>
+diff --git a/python/sglang/kernels/ops/embeddings/engram_gather.py b/python/sglang/kernels/ops/embeddings/engram_gather.py
+index 66f21e75be77d6c266a7098c063ce5e37fba9be2..716ecd9adf0ff292827914483d1516e98cce53cb 100644
+--- a/python/sglang/kernels/ops/embeddings/engram_gather.py
++++ b/python/sglang/kernels/ops/embeddings/engram_gather.py
+@@ -182,6 +182,62 @@ def engram_gather(
+     return out
+ 
+ 
++@triton.jit
++def _engram_private_kernel(
++    records,
++    out,
++    num_records,
++    n,
++    layer,
++    col_lo,
++    COLS: tl.constexpr,
++    LOCAL: tl.constexpr,
++    LAYERS: tl.constexpr,
++    RECORD: tl.constexpr,
++    DIM: tl.constexpr,
++    BLK: tl.constexpr,
++    MXFP4: tl.constexpr,
++    ROWS: tl.constexpr,
++    E8M0_ZERO: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
++    token, col = row // COLS, row % COLS - col_lo
++    owned = (row < n) & (token < num_records) & (col >= 0) & (col < LOCAL)
++    offset = ((token * LAYERS + layer) * LOCAL + col) * RECORD
++    base = records.to(tl.int64) + tl.where(owned, offset, 0)[:, None]
++    offs = tl.arange(0, DIM)[None, :]
++    values = _dequant_rows(
++        base,
++        base + (DIM // 2 if MXFP4 else DIM),
++        0,
++        offs,
++        owned[:, None],
++        DIM,
++        BLK,
++        E8M0_ZERO,
++        MXFP4,
++    )
++    tl.store(
++        out + row[:, None] * DIM + offs,
++        tl.where(owned[:, None], values, 0),
++        mask=(row < n)[:, None],
++    )
++
++
++def engram_dequant_private(records, layer, col_lo, out, block_size, mxfp4):
++    """Expand this layer's staged columns into the zero-filled TP reduction buffer."""
++    tokens, columns, dim = out.shape
++    capacity, layers, local, record = records.shape
++    n = tokens * columns
++    if n:
++        rows = _gather_rows_per_program()
++        _engram_private_kernel[(triton.cdiv(n, rows),)](
++            records, out, capacity, n, layer, col_lo,
++            COLS=columns, LOCAL=local, LAYERS=layers, RECORD=record,
++            DIM=dim, BLK=block_size, MXFP4=mxfp4, ROWS=rows, E8M0_ZERO=_E8M0_ZERO,
++        )
++
++
+ @triton.jit
+ def _engram_rows_to_token_major_kernel(
+     src_ptr,
+diff --git a/python/sglang/kernels/ops/lora/dense/sgemm_lora_a.py b/python/sglang/kernels/ops/lora/dense/sgemm_lora_a.py
+index d8b24f27a8b76d996702baafd19551788ae4468c..e63229774428ee65d95381e8d4a939c95056f432 100644
+--- a/python/sglang/kernels/ops/lora/dense/sgemm_lora_a.py
++++ b/python/sglang/kernels/ops/lora/dense/sgemm_lora_a.py
+@@ -24,6 +24,8 @@ def _sgemm_lora_a_kernel(
+     w_stride_2,
+     output_stride_0,
+     output_stride_1,
++    x_group_stride,
++    output_group_stride,
+     # Information on sequence lengths,ranks and weight id
+     seg_lens,
+     seg_indptr,
+@@ -32,6 +34,7 @@ def _sgemm_lora_a_kernel(
+     sorted_token_ids,
+     # Meta parameters
+     SORTED_BY_ADAPTER: tl.constexpr,
++    GROUPED: tl.constexpr,
+     BLOCK_S: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     BLOCK_K: tl.constexpr,
+@@ -78,6 +81,12 @@ def _sgemm_lora_a_kernel(
+     if pid_s * BLOCK_S >= seg_len:
+         return
+ 
++    if GROUPED:
++        # Groups share the adapter's A matrix and the token routing.
++        group = tl.program_id(2)
++        x += group * x_group_stride
++        output += group * output_group_stride
++
+     # Create pointers for the first block of x and weights[batch_id]
+     # The pointers will be advanced as we move in the K direction
+     # and accumulate
+@@ -124,20 +133,22 @@ def sgemm_lora_a_fwd(
+     weights: torch.Tensor,
+     batch_info: LoRABatchInfo,
+     stack_num: int = 1,
++    *,
++    grouped: bool = False,
+ ) -> torch.Tensor:
+-    # x: (s, input_dim)
++    # x: (s, input_dim) or (s, groups, input_dim) for a grouped projection
+     # weights: (num_lora, stack_num * r, input_dim)
+-    # output: (s, stack_num * r)
++    # output: (*x.shape[:-1], stack_num * r)
+     # stack_num: run_qkv_lora: 3, run_gate_up_lora: 2
+     # when called by run_qkv_lora, the weights.shape[-2] will be 3 * r
+     # input_dim is much larger than r
+ 
+-    assert x.is_contiguous()
++    assert grouped or x.is_contiguous()
+     assert weights.is_contiguous()
+-    assert len(x.shape) == 2
++    assert x.ndim == (3 if grouped else 2)
+     assert len(weights.shape) == 3
+ 
+-    S = x.shape[0]
++    groups = x.shape[1] if grouped else 1
+     R = weights.shape[-2]
+     K = weights.shape[-1]
+     assert x.shape[-1] == K
+@@ -150,11 +161,12 @@ def sgemm_lora_a_fwd(
+     grid = (
+         triton.cdiv(batch_info.max_len, BLOCK_S) * triton.cdiv(R, BLOCK_R),
+         batch_info.bs,
++        groups,
+     )
+ 
+     sorted_by_adapter = batch_info.permutation is not None
+ 
+-    output = torch.empty((S, R), device=x.device, dtype=x.dtype)
++    output = torch.empty((*x.shape[:-1], R), device=x.device, dtype=x.dtype)
+     _sgemm_lora_a_kernel[grid](
+         x,
+         weights,
+@@ -163,18 +175,21 @@ def sgemm_lora_a_fwd(
+         K,
+         stack_num,
+         x.stride(0),
+-        x.stride(1),
++        x.stride(-1),
+         weights.stride(0),
+         weights.stride(1),
+         weights.stride(2),
+         output.stride(0),
+-        output.stride(1),
++        output.stride(-1),
++        x.stride(1) if grouped else 0,
++        output.stride(1) if grouped else 0,
+         batch_info.seg_lens,
+         batch_info.seg_indptr,
+         batch_info.weight_indices,
+         batch_info.lora_ranks,
+         batch_info.permutation,
+         sorted_by_adapter,
++        grouped,
+         BLOCK_S,
+         BLOCK_R,
+         BLOCK_K,
+diff --git a/python/sglang/kernels/ops/lora/dense/sgemm_lora_b.py b/python/sglang/kernels/ops/lora/dense/sgemm_lora_b.py
+index b973306984c1bc5c9d866c6f80f67815f1f0f75a..7cfc1c4111e871d89c21b19538c95325f133ab36 100644
+--- a/python/sglang/kernels/ops/lora/dense/sgemm_lora_b.py
++++ b/python/sglang/kernels/ops/lora/dense/sgemm_lora_b.py
+@@ -23,6 +23,8 @@ def _sgemm_lora_b_kernel(
+     w_stride_2,
+     output_stride_0,
+     output_stride_1,
++    x_group_stride,
++    output_group_stride,
+     # Information on sequence lengths and weight id
+     seg_lens,
+     seg_indptr,
+@@ -31,6 +33,7 @@ def _sgemm_lora_b_kernel(
+     sorted_token_ids,
+     # Meta parameters
+     SORTED_BY_ADAPTER: tl.constexpr,
++    GROUPED: tl.constexpr,
+     BLOCK_S: tl.constexpr,
+     BLOCK_N: tl.constexpr,
+     BLOCK_K: tl.constexpr,
+@@ -80,6 +83,13 @@ def _sgemm_lora_b_kernel(
+     if pid_s * BLOCK_S >= seg_len:
+         return
+ 
++    if GROUPED:
++        group = tl.program_id(2)
++        x += group * x_group_stride
++        output += group * output_group_stride
++        # B's TP-local output rows are adjacent blocks of N per group.
++        weights += group * N * w_stride_1
++
+     # Create pointers for the first block of x and weights[batch_id]
+     # The pointers will be advanced as we move in the K direction
+     # and accumulate
+@@ -129,19 +139,22 @@ def sgemm_lora_b_fwd(
+     weights: torch.Tensor,
+     batch_info: LoRABatchInfo,
+     base_output: torch.Tensor = None,
++    *,
++    grouped: bool = False,
+ ) -> torch.Tensor:
+-    # x: (s, max_r)
++    # x: (s, max_r) or (s, groups, max_r) for a grouped projection
+     # weights: (num_lora, output_dim, max_r)
+-    # output: (s, output_dim)
++    # output: (*x.shape[:-1], output_dim // groups)
+     # output_dim is much larger than max_r
+ 
+     assert x.is_contiguous()
+     assert weights.is_contiguous()
+-    assert len(x.shape) == 2
++    assert x.ndim == (3 if grouped else 2)
+     assert len(weights.shape) == 3
+ 
+-    S = x.shape[0]
+-    N = weights.shape[-2]
++    groups = x.shape[1] if grouped else 1
++    N = weights.shape[-2] // groups
++    assert N * groups == weights.shape[-2]
+     R = weights.shape[-1]
+     assert x.shape[-1] == R
+ 
+@@ -153,12 +166,15 @@ def sgemm_lora_b_fwd(
+     grid = (
+         triton.cdiv(batch_info.max_len, BLOCK_S) * triton.cdiv(N, BLOCK_N),
+         batch_info.bs,
++        groups,
+     )
+ 
+     if base_output is None:
+-        output = torch.zeros((S, N), device=x.device, dtype=x.dtype)
++        output = torch.zeros((*x.shape[:-1], N), device=x.device, dtype=x.dtype)
+     else:
+         output = base_output
++        if grouped:
++            assert output.shape == (*x.shape[:-1], N)
+ 
+     sorted_by_adapter = batch_info.permutation is not None
+     _sgemm_lora_b_kernel[grid](
+@@ -168,18 +184,21 @@ def sgemm_lora_b_fwd(
+         N,
+         R,
+         x.stride(0),
+-        x.stride(1),
++        x.stride(-1),
+         weights.stride(0),
+         weights.stride(1),
+         weights.stride(2),
+         output.stride(0),
+-        output.stride(1),
++        output.stride(-1),
++        x.stride(1) if grouped else 0,
++        output.stride(1) if grouped else 0,
+         batch_info.seg_lens,
+         batch_info.seg_indptr,
+         batch_info.weight_indices,
+         batch_info.lora_ranks,
+         batch_info.permutation,
+         sorted_by_adapter,
++        grouped,
+         BLOCK_S,
+         BLOCK_N,
+         BLOCK_R,
+diff --git a/python/sglang/srt/arg_groups/deepseek_v4_hook.py b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+index 14ebb538e69af55a935e8c6779a7082d77da3f6a..901bb97b025ff40d5ad5428db0740fd87f55957f 100644
+--- a/python/sglang/srt/arg_groups/deepseek_v4_hook.py
++++ b/python/sglang/srt/arg_groups/deepseek_v4_hook.py
+@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
+ from sglang.srt.arg_groups.engram_config import (
+     EngramConfig,
+     EngramLookup,
++    EngramPlacement,
+     EngramReplication,
+     cols_per_rank,
+ )
+@@ -48,6 +49,11 @@ def _attention_is_tensor_parallel(cfg) -> bool:
+     return attn_tp_size > 1
+ 
+ 
++def _lora_requested(cfg) -> bool:
++    # check_lora_server_args resolves a paths-only request later in startup.
++    return bool(cfg.enable_lora) or (cfg.enable_lora is None and bool(cfg.lora_paths))
++
++
+ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
+     from sglang.srt.utils.device import is_sm100_supported
+ 
+@@ -60,6 +66,8 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
+         or cfg.kv_cache_dtype != "fp8_e4m3"
+         # MegaAttention pads each rank to a 64-head tile under attention TP.
+         or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
++        # MegaAttention reads wq_b and wo_a weights directly.
++        or _lora_requested(cfg)
+         or (layout.is_set() and layout.get().lower() not in ("auto", "v41", "v41_new"))
+     ):
+         return "flashmla"
+@@ -77,6 +85,23 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
+             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
+         return
+     config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
++    private = config.placement == EngramPlacement.CPU_PRIVATE
++    if private:
++        if not get_platform().is_cuda:
++            raise ValueError("--engram-config: placement 'cpu_private' needs CUDA.")
++        if (
++            cfg.attn_dp_size > 1
++            or cfg.attn_cp_size > 1
++            or cfg.enable_prefill_cp
++            or cfg.dcp_size > 1
++        ):
++            raise ValueError(
++                "--engram-config: cpu_private does not support DP or CP attention."
++            )
++        if cfg.enable_nvidia_megakernel:
++            raise ValueError(
++                "--engram-config: cpu_private cannot use --enable-nvidia-megakernel."
++            )
+     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
+         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
+     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
+@@ -85,12 +110,13 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
+         raise ValueError(
+             f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
+         )
+-    if config.lookup == EngramLookup.ALL_TO_ALL:
++    if config.lookup == EngramLookup.ALL_TO_ALL or private:
+         text_config = model_config_of(server_args).hf_text_config
+         columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
+         if cols_per_rank(columns, cfg.tp_size) is None:
++            option = "placement 'cpu_private'" if private else "lookup 'all_to_all'"
+             raise ValueError(
+-                f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
++                f"--engram-config: {option} needs the {columns} hash "
+                 f"columns to divide over --tp-size {cfg.tp_size}."
+             )
+     # One mapping per TP group, which its ranks open through /proc.
+@@ -151,6 +177,10 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
+             and cfg.device == "cuda"
+             and is_sm100_supported()
+         ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
++        if _lora_requested(cfg):
++            raise ValueError(
++                "--dsv4-attn-backend flashmla_mega does not support LoRA. Use flashmla."
++            )
+ 
+     if cfg.dsv4_attn_backend == "trtllm":
+         from sglang.srt.utils.device import is_sm100_supported
+@@ -215,6 +245,8 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
+ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
+     """Validate DeepSeek V4 context-parallel configuration."""
+     cfg = resolving_view(server_args)
++    if cfg.enable_cp_decode_attn_tp and _lora_requested(cfg):
++        raise ValueError("DeepSeekV4 --enable-cp-decode-attn-tp does not support LoRA yet.")
+     if not cfg.enable_prefill_cp:
+         return
+ 
+@@ -365,7 +397,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
+                 cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
+             ),
+             ("mixed prefill/decode", cfg.enable_mixed_chunk),
+-            ("LoRA", cfg.enable_lora),
++            ("LoRA", _lora_requested(cfg)),
+             ("radix sessions", cfg.enable_session_radix_cache),
+         )
+         for feature, enabled in incompatible:
+@@ -426,6 +458,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
+             )
+ 
+     incompatible = (
++        # LoRA segments describe all extend rows, including rows trimmed by decoder replay.
++        ("LoRA", _lora_requested(cfg)),
+         (
+             "prefill CP with the prefill CUDA graph",
+             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
+diff --git a/python/sglang/srt/arg_groups/engram_config.py b/python/sglang/srt/arg_groups/engram_config.py
+index 31bee30d0511f3bf245a61b7d4ee8c0f6ce9ef61..f6bb9b99a159fba1055a543260edbaee5876c963 100644
+--- a/python/sglang/srt/arg_groups/engram_config.py
++++ b/python/sglang/srt/arg_groups/engram_config.py
+@@ -8,7 +8,8 @@ from typing import Any, Dict, Optional
+ class EngramPlacement:
+     GPU = "gpu"
+     CPU = "cpu"
+-    ALL = (GPU, CPU)
++    CPU_PRIVATE = "cpu_private"
++    ALL = (GPU, CPU, CPU_PRIVATE)
+ 
+ 
+ class EngramReplication:
+@@ -66,6 +67,15 @@ class EngramConfig:
+                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
+             )
+         config = cls(**raw)
++        if config.placement == EngramPlacement.CPU_PRIVATE:
++            if config.replication != EngramReplication.NONE:
++                raise ValueError(
++                    f"--engram-config: cpu_private cannot use replication {config.replication!r}."
++                )
++            if config.lookup not in (EngramLookup.AUTO, EngramLookup.ALL_REDUCE):
++                raise ValueError(
++                    f"--engram-config: cpu_private cannot use lookup {config.lookup!r}."
++                )
+         if config.replication == EngramReplication.GROUP_SHARDS:
+             if config.lookup not in (EngramLookup.AUTO, EngramLookup.PEER_READ):
+                 raise ValueError(
+diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
+index b0ba46a08ea0ef85e38aa305a8fc0939475779d2..43e64cbb53a8682ed8dd392260ce30adb39ccddf 100644
+--- a/python/sglang/srt/arg_groups/fields/exec_.py
++++ b/python/sglang/srt/arg_groups/fields/exec_.py
+@@ -1242,9 +1242,10 @@ class ExecOffload(msgspec.Struct):
+         Optional[Dict[str, Any]],
+         Arg(
+             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
+-            "'placement' gpu|cpu, 'replication' none|per_node|group_shards, 'lookup' "
++            "'placement' gpu|cpu|cpu_private, 'replication' none|per_node|group_shards, 'lookup' "
+             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
+-            "takes the first value. 'group_shards' also takes 'group_size' and "
++            "takes the first value. 'cpu_private' stages each rank's rows from unregistered "
++            "host memory and uses a TP all-reduce. 'group_shards' also takes 'group_size' and "
+             "'group_store'. "
+             "See docs/advanced_features/engram.",
+             type_parser=json.loads,
+diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
+index f1a89ab1d5d73a5190c52c9dd4f89cd0fb65c7f6..cf06419e01c8759d076cc034cf18a13b17bc71cb 100644
+--- a/python/sglang/srt/arg_groups/fields/memory.py
++++ b/python/sglang/srt/arg_groups/fields/memory.py
+@@ -119,7 +119,7 @@ class Memory(msgspec.Struct):
+     ] = "cache"
+     hicache_ratio: A[
+         Optional[float],
+-        "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
++        "The ratio of the size of host KV cache memory pool to the size of device pool. DeepSeek V4 supports ratios below 1 for a smaller L2 cache. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
+     ] = None
+     hicache_size: A[
+         int,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 11f058b61738d0188ad0b9c8ead5706a71022731..09e44f5b3384f7f17cc12930f82af664a50514fb 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -920,6 +920,7 @@ class Envs:
+     # ===================================================================
+     # Per-call cudaHostRegister limit in GB.
+     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
++    SGLANG_HICACHE_CUDA_HOST_ALLOC = EnvBool(False)
+     # Base token count for each MLA/DSA dedup broadcast chunk.
+     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
+     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
+@@ -2143,6 +2144,8 @@ class Envs:
+     # Scheduler-side staging of shared host-table rows on GPUs without ATS
+     # (engram_staging.py); pays off for large prefill batches.
+     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
++    SGLANG_ENGRAM_PRIVATE_GATHER_THREADS = EnvInt(4)
++    SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS = EnvInt(512)
+ 
+     # Kernels and indexer
+     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index a199b8414b66ba9abc60f264d831bc75c5d7c8f5..06664895e4927faf5edad7b47226d1d300389f82 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -27,6 +27,7 @@ from torch import nn
+ from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
+ from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
+ from sglang.kernels.ops.embeddings.engram_gather import (
++    engram_dequant_private,
+     engram_gather,
+     engram_rows_to_token_major,
+     unpack_mxfp4_rows,
+@@ -346,8 +347,9 @@ class EngramHasher(nn.Module):
+         )
+ 
+     def forward(
+-        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
++        self, input_ids: torch.Tensor, forward_batch: ForwardBatch, *, commit: bool = True
+     ) -> torch.Tensor:
++        """Use commit=False to peek at a batch's rows before the forward updates history."""
+         assert self.history is not None, "EngramHasher.init_history was not called"
+         n = self.max_ngram_size
+         num_tokens = input_ids.shape[0]
+@@ -356,7 +358,8 @@ class EngramHasher(nn.Module):
+             # A DP-attention idle batch carries pad rows; nothing reads its hashes.
+             return self.new_hash_ids(input_ids).zero_()
+         if (
+-            mode.is_extend()
++            commit
++            and mode.is_extend()
+             and not mode.is_target_verify()
+             and envs.SGLANG_OPT_ENGRAM_EXTEND_HASH.get()
+             and _cuda_kernels(input_ids)
+@@ -430,8 +433,10 @@ class EngramHasher(nn.Module):
+             commit_rows = torch.where(lens > 0, req_slots, self.pad_row)
+             commit_last = (starts + lens - 1).clamp(0, num_tokens - 1)
+ 
++        if not commit:
++            commit_rows = None
+         if _cuda_kernels(input_ids):
+-            if kmode == MODE_DECODE:
++            if kmode == MODE_DECODE and commit:
+                 # out_cache_loc 0 marks the CUDA-graph padded rows that must not commit.
+                 assert forward_batch.out_cache_loc is not None
+                 return engram_hash_ids_and_commit(
+@@ -724,7 +729,9 @@ class _HostTable:
+     pin are never released because the table is read by every forward.
+     """
+ 
+-    def __init__(self, replication: str, nbytes: int, name: str, group):
++    def __init__(
++        self, replication: str, nbytes: int, name: str, group, *, register: bool = True
++    ):
+         self.replication = replication
+         self.nbytes = nbytes
+         self.group = group
+@@ -758,6 +765,9 @@ class _HostTable:
+             # Every rank holds the fd before rank 0 continues; the /proc path only
+             # resolves while rank 0 keeps its descriptor.
+             group.barrier()
++        if not register:
++            self.device_ptr = None
++            return
+         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
+         if int(err) != 0:
+             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+@@ -1303,6 +1313,9 @@ class EngramEmbedding(nn.Module):
+         self._sort_host_reads = False
+         self.staged_by_scheduler = False
+         self.peer: Optional[_PeerShards] = None
++        self.records: Optional[torch.Tensor] = None
++        self.private_static: Optional[torch.Tensor] = None
++        self.private_records: Optional[torch.Tensor] = None
+         config = resolve_engram_config(len(column_bounds) - 1)
+         self.lookup = config.lookup
+         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
+@@ -1331,6 +1344,8 @@ class EngramEmbedding(nn.Module):
+             weight, scale = self.peer.views()
+             self.weight = nn.Parameter(weight, requires_grad=False)
+             self.scale = nn.Parameter(scale, requires_grad=False)
++        elif config.placement == EngramPlacement.CPU_PRIVATE:
++            self._init_private_table(layer_id, tp_rank)
+         elif config.placement == EngramPlacement.CPU:
+             self._init_host_table(num_embeddings, dim, layer_id, config.replication)
+         else:
+@@ -1367,6 +1382,52 @@ class EngramEmbedding(nn.Module):
+         self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
+         self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+ 
++    def _init_private_table(self, layer_id: int, tp_rank: int):
++        assert self._cols_per_rank is not None and self.lookup == EngramLookup.ALL_REDUCE
++        self.col_lo = tp_rank * self._cols_per_rank
++        record = self.row_bytes + self.dim // FP8_BLOCK_SIZE
++        size = self.rows * record
++        self.host_table = _HostTable(
++            EngramReplication.NONE,
++            max(1, size),
++            f"sglang_engram_{layer_id}",
++            None,
++            register=False,
++        )
++        self.records = self.host_table.bytes[:size].view(self.rows, record)
++        self.weight = nn.Parameter(
++            self.records[:, : self.row_bytes].view(_table_dtype(self.mxfp4)),
++            requires_grad=False,
++        )
++        self.scale = nn.Parameter(
++            self.records[:, self.row_bytes :].view(torch.float8_e8m0fnu),
++            requires_grad=False,
++        )
++
++    def private_lookup(
++        self,
++        hash_ids: torch.Tensor,
++        layer: int,
++        staged: Optional[tuple[torch.Tensor, torch.cuda.Event]],
++    ) -> torch.Tensor:
++        """Dequantize this forward's staged rows and combine the TP column shards."""
++        if staged is not None:
++            records, copied = staged
++            stream = torch.cuda.current_stream()
++            stream.wait_event(copied)
++            records.record_stream(stream)
++        elif torch.cuda.is_current_stream_capturing():
++            records = self.private_static
++        else:
++            records = self.private_records
++        out = self.new_rows(hash_ids)
++        engram_dequant_private(
++            records, layer, self.col_lo, out, FP8_BLOCK_SIZE, self.mxfp4
++        )
++        if self.tp_size > 1 and out.numel():
++            out = self._reduce_owned_rows(out)
++        return out
++
+     @property
+     def _shared(self) -> bool:
+         return (
+@@ -1401,7 +1462,13 @@ class EngramEmbedding(nn.Module):
+             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
+             "quantization_config.engram_embed_quant = 'mxfp4'"
+         )
+-        dst.copy_(src)
++        if self.records is None:
++            dst.copy_(src)
++        else:
++            # A strided copy/cast must not materialize a shard-sized temporary.
++            chunk = max(1, (64 << 20) // (dst.shape[1] * dst.element_size()))
++            for start in range(0, self.rows, chunk):
++                dst[start : start + chunk].copy_(src[start : start + chunk])
+         if self.host_table is not None:
+             self.host_table.dirty = True
+ 
+@@ -1796,6 +1863,15 @@ class Engram(nn.Module):
+     ) -> torch.Tensor:
+         """The rows the scheduler staged for this batch, else the table lookup."""
+         staged = None if forward_batch is None else forward_batch.engram_staged_rows
++        if self.embed.records is not None:
++            if (
++                forward_batch is not None
++                and forward_batch.forward_mode.is_extend_without_speculative()
++                and torch.cuda.is_current_stream_capturing()
++                and not is_in_breakable_cuda_graph()
++            ):
++                raise RuntimeError("cpu_private Engram needs eager or breakable prefill")
++            return self.embed.private_lookup(hash_ids, self.layer_hash_index, staged)
+         if staged is not None:
+             return self.embed.dequant_staged(
+                 *staged[self.layer_hash_index], hash_ids.shape
+diff --git a/python/sglang/srt/layers/engram_staging.py b/python/sglang/srt/layers/engram_staging.py
+index 1123fef51439d1b2fbfbb7bbcdd69500b1708ab1..57030544df65068796883b953aa4d1b89da6d3ef 100644
+--- a/python/sglang/srt/layers/engram_staging.py
++++ b/python/sglang/srt/layers/engram_staging.py
+@@ -1,9 +1,12 @@
+-"""Scheduler-side staging of DeepSeek-V4.1 engram rows from the shared host table.
++"""Staging of DeepSeek-V4.1 Engram rows from shared and TD-private host tables.
+ 
+ Without ATS the forward's gather of random host rows is slow (_sorted_host_reads).
+ The scheduler knows an extend batch's tokens before its forward, so it hashes them
+ on the CPU, gathers each layer's rows into pinned memory, and copies them to the GPU
+ on a side stream while the previous forward runs; the layer only dequantizes them.
++
++Private tables are inaccessible to the GPU. Decode and verify hash their device
++tokens before the forward, then copy the selected records into a graph-stable buffer.
+ """
+ 
+ from __future__ import annotations
+@@ -14,6 +17,7 @@ from typing import TYPE_CHECKING, Optional
+ import numpy as np
+ import torch
+ 
++from sglang.srt.arg_groups.engram_config import EngramPlacement
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.engram import (
+     Engram,
+@@ -21,14 +25,21 @@ from sglang.srt.layers.engram import (
+     EngramHasher,
+ )
+ from sglang.srt.model_executor.encoder_swa_replay import replay_len
+-from sglang.srt.runtime_context import get_parallel
++from sglang.srt.runtime_context import (
++    get_exec,
++    get_parallel,
++    max_speculative_num_draft_tokens,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.schedule_batch import ScheduleBatch
++    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ 
+ # Per engram layer: device table rows (fp8, or packed MXFP4), device e8m0 scales,
+ # and the event of their copy.
+-StagedRows = list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]
++SharedStagedRows = list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]
++PrivateStagedRows = tuple[torch.Tensor, torch.cuda.Event]
++StagedRows = SharedStagedRows | PrivateStagedRows
+ 
+ _GATHER_THREADS = 16
+ 
+@@ -56,14 +67,29 @@ class EngramRowStager:
+     def from_model(
+         cls, model: torch.nn.Module, hasher: EngramHasher, device: torch.device
+     ) -> Optional[EngramRowStager]:
+-        """A stager when every engram table is shared_host_table_without_ats."""
+-        if not envs.SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING.get():
++        """Find the model's Engram layers in checkpoint hash order."""
++        config = get_exec().offload.engram_config
++        private = config is not None and config.placement == EngramPlacement.CPU_PRIVATE
++        if not private and not envs.SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING.get():
+             return None
+         engrams = sorted(
+             (m for m in model.modules() if isinstance(m, Engram)),
+             key=lambda m: m.layer_hash_index,
+         )
+         embeds = [m.embed for m in engrams]
++        if private and embeds:
++            body = getattr(model, "model", model)
++            late = getattr(body, "late_layer_start", None)
++            if late is not None and any(
++                getattr(layer, "engram", None) is not None for layer in body.layers[late:]
++            ):
++                raise ValueError("cpu_private Engram layers must precede the decoder SWA replay tail")
++            # Positional lookup requires the same ordering as the model's hash output.
++            if [m.layer_hash_index for m in engrams] != list(range(len(engrams))):
++                raise ValueError("cpu_private needs all Engram layers on the same pipeline stage")
++            graph_bs = get_exec().graph.cuda_graph_config.decode.bs or [1]
++            capacity = max(graph_bs) * (max_speculative_num_draft_tokens() or 1)
++            return EngramPrivateStager(hasher, embeds, device, capacity)
+         if (
+             not embeds
+             # Prefill CP hashes the whole prompt and keeps this rank's rows.
+@@ -148,3 +174,113 @@ class EngramRowStager:
+         for chunk in chunks:
+             chunk.result()
+         return out
++
++
++class EngramPrivateStager(EngramRowStager):
++    """Stage interleaved records for the rank's hash columns in all Engram layers."""
++
++    def __init__(
++        self,
++        hasher: EngramHasher,
++        embeds: list[EngramEmbedding],
++        device: torch.device,
++        capacity: int,
++    ):
++        self.hasher = hasher
++        self.embeds = embeds
++        self.device = device
++        first = embeds[0]
++        self.col_lo, self.cols = first.col_lo, first._cols_per_rank
++        self.record = first.records.shape[1]
++        assert all(
++            (e.col_lo, e._cols_per_rank, e.records.shape[1])
++            == (self.col_lo, self.cols, self.record)
++            for e in embeds
++        )
++        starts = torch.tensor([e.row_start for e in embeds], device="cpu").view(1, -1, 1)
++        self.row_starts = {"cpu": starts, device.type: starts.to(device)}
++        self.threads = envs.SGLANG_ENGRAM_PRIVATE_GATHER_THREADS.get()
++        self.inline_tokens = envs.SGLANG_ENGRAM_PRIVATE_INLINE_TOKENS.get()
++        self.pool = ThreadPoolExecutor(self.threads)
++        self.copy_stream = torch.cuda.Stream(device)
++        self.static = torch.zeros(self._shape(capacity), dtype=torch.uint8, device=device)
++        # Keep host buffers pageable on confidential GPUs. The scheduler and
++        # forward own separate buffers. Fence each H2D before reusing its source.
++        self._host = {}
++        self._copied = {}
++        for e in embeds:
++            e.staged_by_scheduler = True
++            e.private_records = e.private_static = self.static
++
++    def _shape(self, count: int) -> tuple[int, int, int, int]:
++        return count, len(self.embeds), self.cols, self.record
++
++    def local_ids(self, ids: torch.Tensor) -> torch.Tensor:
++        own = ids[:, :, self.col_lo : self.col_lo + self.cols]
++        return (own - self.row_starts[ids.device.type]).to(torch.int32)
++
++    def gather(self, local: torch.Tensor, out: torch.Tensor) -> None:
++        n = local.shape[0]
++        step = max(64, -(-n // self.threads))
++
++        def chunk(lo):
++            hi = min(lo + step, n)
++            tmp = torch.empty(
++                (hi - lo) * self.cols, self.record, dtype=torch.uint8, device="cpu"
++            )
++            for layer, e in enumerate(self.embeds):
++                torch.index_select(e.records, 0, local[lo:hi, layer].reshape(-1), out=tmp)
++                out[lo:hi, layer].copy_(tmp.view(hi - lo, self.cols, self.record))
++
++        starts = range(0, n, step)
++        if n <= self.inline_tokens:
++            for lo in starts:
++                chunk(lo)
++        else:
++            for future in [self.pool.submit(chunk, lo) for lo in starts]:
++                future.result()
++
++    def _gather_host(self, purpose: str, ids: torch.Tensor) -> torch.Tensor:
++        n = ids.shape[0]
++        local = self.local_ids(ids).cpu()
++        if purpose in self._copied:
++            self._copied[purpose].synchronize()
++        host = self._host.get(purpose)
++        if host is None or host.shape[0] < n:
++            host = torch.empty(self._shape(n), dtype=torch.uint8, device="cpu")
++            self._host[purpose] = host
++        host = host[:n]
++        self.gather(local, host)
++        return host
++
++    def stage(self, batch: ScheduleBatch) -> Optional[PrivateStagedRows]:
++        if not batch.forward_mode.is_extend_without_speculative():
++            return None
++        windows = self._windows(batch)
++        if windows is None:
++            return None
++        ids, _ = self.hasher.hash_windows(*windows)
++        host = self._gather_host("extend", ids)
++        with torch.cuda.stream(self.copy_stream):
++            records = host.to(self.device, non_blocking=True)
++            copied = self.copy_stream.record_event()
++        self._copied["extend"] = copied
++        return records, copied
++
++    def stage_forward(self, batch: ForwardBatch, *, replay: bool) -> None:
++        if batch.engram_staged_rows is not None or batch.forward_mode.is_idle():
++            return
++        n = batch.input_ids.shape[0]
++        if n == 0:
++            return
++        ids = self.hasher(batch.input_ids, batch, commit=False)
++        host = self._gather_host("forward", ids)
++        if n <= self.static.shape[0]:
++            records = self.static
++        else:
++            assert not replay, "Engram staging must cover every captured decode bucket"
++            records = torch.empty(self._shape(n), dtype=torch.uint8, device=self.device)
++        records[:n].copy_(host, non_blocking=True)
++        self._copied["forward"] = torch.cuda.current_stream(self.device).record_event()
++        for e in self.embeds:
++            e.private_records = records
+diff --git a/python/sglang/srt/lora/backend/base_backend.py b/python/sglang/srt/lora/backend/base_backend.py
+index 2caced1846d7b1192a69a2cac90a8ce6a1035a62..1438ad5b44743ef4bd99e6ac60826a707d4f9272 100644
+--- a/python/sglang/srt/lora/backend/base_backend.py
++++ b/python/sglang/srt/lora/backend/base_backend.py
+@@ -35,6 +35,7 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
+     supports_prefill_cuda_graph: bool = False
+     # Supporting backends must handle both eager execution and decode CUDA graphs.
+     supports_dp_attention: bool = False
++    supports_grouped_lora: bool = False
+     # Kernels ignore lora_ranks and read stacked slice p at p * max_lora_rank;
+     # the pool spaces stacked A at max_lora_rank and zeroes rank tails.
+     uses_max_rank_spaced_lora_layout: bool = False
+@@ -186,6 +187,16 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
+         """
+         pass
+ 
++    def run_grouped_lora(
++        self,
++        x: torch.Tensor,
++        lora_a: torch.Tensor,
++        lora_b: torch.Tensor,
++        base_output: torch.Tensor,
++    ) -> torch.Tensor:
++        """Add B[adapter, group] @ A[adapter] @ x[token, group] to base_output."""
++        raise NotImplementedError("Grouped LoRA projections require --lora-backend triton")
++
+     def run_qkv_lora(
+         self,
+         x: torch.Tensor,
+diff --git a/python/sglang/srt/lora/backend/triton_backend.py b/python/sglang/srt/lora/backend/triton_backend.py
+index c71b72a718ec21a2b86dc2c2f5c2ec709732dc28..6e39e5e8d56b7c96033377c91aaad844a977e6a8 100644
+--- a/python/sglang/srt/lora/backend/triton_backend.py
++++ b/python/sglang/srt/lora/backend/triton_backend.py
+@@ -216,6 +216,8 @@ class TritonLoRABackend(BaseLoRABackend):
+         **kwargs,
+     ):
+         super().__init__(max_loras_per_batch, device)
++        # XPU and UNO inherit batch preparation but use different execution paths.
++        self.supports_grouped_lora = self.name == "triton"
+         # Merged-segment variant of batch_info; set alongside it in
+         # prepare_lora_batch and cleared together in reset_batch_state.
+         self.sgemm_batch_info: Optional[LoRABatchInfo] = None
+@@ -303,6 +305,18 @@ class TritonLoRABackend(BaseLoRABackend):
+             x, weights, self._sgemm_info(pruned_batch_info), base_output
+         )
+ 
++    def run_grouped_lora(
++        self,
++        x: torch.Tensor,
++        lora_a: torch.Tensor,
++        lora_b: torch.Tensor,
++        base_output: torch.Tensor,
++    ) -> torch.Tensor:
++        # Every local group follows the same live token segments and permutation.
++        info = self._sgemm_info()
++        hidden = sgemm_lora_a_fwd(x, lora_a, info, grouped=True)
++        return sgemm_lora_b_fwd(hidden, lora_b, info, base_output, grouped=True)
++
+     def run_qkv_lora(
+         self,
+         x: torch.Tensor,
+diff --git a/python/sglang/srt/lora/layers.py b/python/sglang/srt/lora/layers.py
+index 72527bf5fd620d6b471be0e4eedc5bc76f857aa8..0efeab87e930f84b85e06ac7f18d5fdeb4381ccf 100644
+--- a/python/sglang/srt/lora/layers.py
++++ b/python/sglang/srt/lora/layers.py
+@@ -502,6 +502,16 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
+         )
+         return lora_output
+ 
++    def apply_grouped_lora(
++        self, base_output: torch.Tensor, x: torch.Tensor
++    ) -> torch.Tensor:
++        """Apply wo_a LoRA to [tokens, local groups, features] activations."""
++        if not self.lora_active:
++            return base_output
++        return self.lora_backend.run_grouped_lora(
++            x, self.A_buffer, self.B_buffer, base_output
++        )
++
+     def start_lora_a_overlap(self, x: torch.Tensor) -> None:
+         if self.lora_backend.supports_lora_a_overlap:
+             self.lora_backend.start_lora_a_overlap(x, self.A_buffer)
+diff --git a/python/sglang/srt/lora/lora.py b/python/sglang/srt/lora/lora.py
+index 25db9ad7558570aa86f088d8e220485e19679e90..8d99ea7690165f528c7605ff8a4312aa9b214d32 100644
+--- a/python/sglang/srt/lora/lora.py
++++ b/python/sglang/srt/lora/lora.py
+@@ -149,7 +149,7 @@ class LoRAAdapter(nn.Module):
+ 
+         # Get normalized target modules for filtering
+         normalized_target_modules = get_normalized_target_modules(
+-            self.config.target_modules
++            self.config.target_modules, self.base_model
+         )
+         for name, loaded_weight in loader._get_weights_iterator(
+             DefaultModelLoader.Source(
+@@ -164,7 +164,7 @@ class LoRAAdapter(nn.Module):
+         from sglang.srt.lora.utils import get_normalized_target_modules
+ 
+         normalized_target_modules = get_normalized_target_modules(
+-            self.config.target_modules
++            self.config.target_modules, self.base_model
+         )
+         for name, tensor in tensors.items():
+             self._process_weight(name, tensor, normalized_target_modules)
+diff --git a/python/sglang/srt/lora/lora_manager.py b/python/sglang/srt/lora/lora_manager.py
+index 7185e77cab814f50282c6751dc6beb498ed8ad4e..5c0fc3694c247b450f5dede9bcca1a4996be236f 100644
+--- a/python/sglang/srt/lora/lora_manager.py
++++ b/python/sglang/srt/lora/lora_manager.py
+@@ -814,7 +814,9 @@ class LoRAManager:
+             )
+             target_modules = self.target_modules
+         elif target_modules:
+-            self.target_modules = get_normalized_target_modules(target_modules)
++            self.target_modules = get_normalized_target_modules(
++                target_modules, self.base_model
++            )
+         else:
+             self.target_modules = set()
+ 
+@@ -858,7 +860,7 @@ class LoRAManager:
+                 )
+ 
+             adapter_target_modules = get_normalized_target_modules(
+-                config.target_modules
++                config.target_modules, self.base_model
+             )
+ 
+             if target_modules is not None:
+@@ -1054,6 +1056,7 @@ class LoRAManager:
+ 
+         self.embed_tokens_module: Optional[BaseLayerWithLoRA] = None
+         self.lm_head_module: Optional[BaseLayerWithLoRA] = None
++        grouped_modules = getattr(self.base_model, "grouped_lora_modules", ())
+ 
+         # When tie_word_embeddings=True, lm_head is the same Python object as
+         # embed_tokens. PyTorch's named_modules() deduplicates by object identity,
+@@ -1159,6 +1162,14 @@ class LoRAManager:
+                 layer_id = get_layer_id(module_name)
+                 if layer_id is None:
+                     continue
++                if (
++                    parts[-1] in grouped_modules
++                    and not self.lora_backend.supports_grouped_lora
++                ):
++                    raise ValueError(
++                        f"{module_name} is a grouped projection and requires "
++                        "--lora-backend triton"
++                    )
+                 self.lora_modules[layer_id][module_name] = self.set_lora_module(
+                     module_name, module
+                 )
+diff --git a/python/sglang/srt/lora/mem_pool.py b/python/sglang/srt/lora/mem_pool.py
+index 482f3570e7c45abd77889d3ddfb7722ce5f871fe..05fe0826e0d7d446ca1fd593a0e48b28f2221032 100644
+--- a/python/sglang/srt/lora/mem_pool.py
++++ b/python/sglang/srt/lora/mem_pool.py
+@@ -259,7 +259,9 @@ class LoRAMemoryPool:
+                 return False
+             if config.lora_added_tokens_size > self.lora_added_tokens_size:
+                 return False
+-            target_module_names = get_normalized_target_modules(config.target_modules)
++            target_module_names = get_normalized_target_modules(
++                config.target_modules, self.base_model
++            )
+             if "all" in target_module_names:
+                 return True
+             return target_module_names.issubset(self.target_modules)
+@@ -373,7 +375,12 @@ class LoRAMemoryPool:
+         # commit to allocating 4D per-expert LoRA buffers.
+         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+ 
+-        return any(isinstance(m, FusedMoE) for m in base_model.modules())
++        should_apply = getattr(base_model, "should_apply_lora", None)
++        return any(
++            isinstance(unwrap_lora_layer(module), FusedMoE)
++            and (should_apply is None or should_apply(name))
++            for name, module in base_model.named_modules()
++        )
+ 
+     def _get_num_local_experts(self, base_model: torch.nn.Module) -> int:
+         """Resident factor count; new MoE LoRA providers use EP-local factors."""
+diff --git a/python/sglang/srt/lora/utils.py b/python/sglang/srt/lora/utils.py
+index 72184469df9caa208583c07cecdcd16e6f75700a..3c677fc822cf539089abc6beac9ca03cce478146 100644
+--- a/python/sglang/srt/lora/utils.py
++++ b/python/sglang/srt/lora/utils.py
+@@ -298,6 +298,7 @@ def get_default_hidden_dim(
+ 
+ def get_normalized_target_modules(
+     target_modules: Union[str, Iterable[str]],
++    base_model: Optional[torch.nn.Module] = None,
+ ) -> set[str]:
+     """
+     Mapping a list of target module name to names of the normalized LoRA weights.
+@@ -345,11 +346,17 @@ def get_normalized_target_modules(
+     }
+ 
+     result = set()
++    map_target = getattr(base_model, "get_lora_target_module_name", None)
+     for name in target_modules:
++        if map_target is not None:
++            name = map_target(name)
+         qualified_name = ".".join(name.split(".")[-2:])
+         if qualified_name in PRESERVED_LORA_TARGET_NAMES:
+             result.add(qualified_name)
+             continue
++        if qualified_name in {"attn.wq_b", "self_attn.wq_b"}:
++            result.add("wq_b")
++            continue
+         base_name = name.split(".")[-1]
+         normalized_name = params_mapping.get(base_name, base_name)
+         result.add(normalized_name)
+@@ -407,6 +414,7 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
+     "down_proj_moe",
+     "down_proj_shared_moe",
+     "wo_ud",
++    "wo_b",
+ ]
+ DSA_INDEXER_LORA_NAMES = frozenset(
+     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
+@@ -417,6 +425,8 @@ REPLICATED_LINEAR_LORA_NAMES = [
+     "fused_qkv_a_proj_with_mqa",
+     "fc1_latent_proj",
+     "fc2_latent_proj",
++    "wq_a",
++    "wkv",
+     *DSA_INDEXER_LORA_NAMES,
+ ]
+ # Attention-projection LoRA modules shard on the attention-TP group, which
+@@ -436,6 +446,9 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
+         "in_proj",
+         "in_proj_qkvz",
+         "self_attn.gate_proj",
++        "wq_b",
++        "wo_a",
++        "wo_b",
+     }
+ )
+ 
+@@ -460,6 +473,11 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
+         "fused_qkv_a_proj_with_mqa",
+         "q_b_proj",
+         "kv_b_proj",
++        "wq_a",
++        "wq_b",
++        "wkv",
++        "wo_a",
++        "wo_b",
+     }
+     | DSA_INDEXER_LORA_NAMES
+     | PRESERVED_LORA_TARGET_NAMES
+@@ -485,8 +503,11 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
+     dsa_indexer_leaf_names = {
+         target_name.split(".")[-1] for target_name in DSA_INDEXER_LORA_NAMES
+     }
++    should_apply = getattr(model, "should_apply_lora", None)
+     for name, module in model.named_modules():
+         if isinstance(module, FusedMoE):
++            if should_apply is not None and not should_apply(name):
++                continue
+             raw_names.add("gate_up_proj")
+             raw_names.add("down_proj")
+         elif isinstance(module, ParallelLMHead):
+@@ -494,11 +515,13 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
+         elif isinstance(module, VocabParallelEmbedding):
+             raw_names.add("embed_tokens")
+         elif isinstance(module, LinearBase):
++            if should_apply is not None and not should_apply(name):
++                continue
+             parts = name.split(".")
+             leaf_name = parts[-1]
+             parent_qualified_name = ".".join(parts[-2:])
+             if parent_qualified_name in (
+-                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES
++                DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES | {"self_attn.wq_b"}
+             ):
+                 raw_names.add(parent_qualified_name)
+             elif leaf_name in dsa_indexer_leaf_names:
+diff --git a/python/sglang/srt/mem_cache/hicache_auto_size.py b/python/sglang/srt/mem_cache/hicache_auto_size.py
+index 5b2748d75a5e36a32f4edfd8b71c61b173d114e5..2d5cec9de89f0e319cb2d0ffb14fa876a44688bf 100644
+--- a/python/sglang/srt/mem_cache/hicache_auto_size.py
++++ b/python/sglang/srt/mem_cache/hicache_auto_size.py
+@@ -118,13 +118,25 @@ def auto_size_hicache(
+ 
+     Resolution nulls the fraction for an explicit --hicache-ratio/--hicache-size.
+     """
++    if not enabled:
++        yield
++        return
+     fraction = get_memory().hicache_host_memory_fraction
+-    if not enabled or fraction is None:
+-        from sglang.srt.mem_cache.pool_host.rocm_budget import explicit_size_scope
+-
+-        # gfx950 pins only its TTM share: book explicit sizes against it; else no-op
+-        with explicit_size_scope(enabled):
+-            yield
++    if fraction is None:
++        pool = params.token_to_kv_pool_allocator.get_kvcache()
++        if isinstance(pool, DeepSeekV4TokenToKVPool):
++            allocator = get_allocator_class_from_storage(get_allocator_type())
++            budget = host_memory_budget_plain_hugetlb(allocator, pool.device)
++            # Sample each rank's share before any rank pins its first V4 sub-pool.
++            if torch.distributed.is_initialized():
++                torch.distributed.barrier(group=get_parallel().world_group.cpu_group)
++            with host_memory_budget_scope(budget):
++                yield
++        else:
++            from sglang.srt.mem_cache.pool_host.rocm_budget import explicit_size_scope
++
++            with explicit_size_scope(enabled):
++                yield
+         return
+     requested = get_memory().hicache_ratio
+     device_bytes = _estimate_hicache_bytes(params, draft_plan)
+diff --git a/python/sglang/srt/mem_cache/kv/memory/host_backing.py b/python/sglang/srt/mem_cache/kv/memory/host_backing.py
+index 381a75c277d41f5126fa4d092e4609a500a1bedf..d450ef96b4d88d04723bd8799a7e37081e5c5402 100644
+--- a/python/sglang/srt/mem_cache/kv/memory/host_backing.py
++++ b/python/sglang/srt/mem_cache/kv/memory/host_backing.py
+@@ -187,7 +187,7 @@ class _SharedPageEnvelopeHostBacking:
+ 
+         self.pin_memory = pin_memory
+         self.lock = threading.RLock()
+-        alloc_func = ALLOC_MEMORY_FUNCS[device_buffers[0].device]
++        alloc_func = ALLOC_MEMORY_FUNCS[device_buffers[0].device.type]
+         self.raw = alloc_func(
+             (total_bytes,),
+             dtype=torch.uint8,
+diff --git a/python/sglang/srt/mem_cache/pool_host/base.py b/python/sglang/srt/mem_cache/pool_host/base.py
+index be34721266f24a90d6ba2cbfec61c9f632c26609..2ccd309a6cd2821bd57610582e2f4b438c00f10d 100644
+--- a/python/sglang/srt/mem_cache/pool_host/base.py
++++ b/python/sglang/srt/mem_cache/pool_host/base.py
+@@ -147,7 +147,7 @@ def _hugetlb_supported(
+     return (
+         allocator is not None
+         and device is not None
+-        and device_uses_allocator(device)
++        and device_uses_allocator(device, allocator)
+         and allocator.supports_hugetlb()
+     )
+ 
+@@ -545,8 +545,8 @@ class HostKVCache(abc.ABC):
+ 
+         Large cudaHostRegister'd buffers are otherwise unpinned by the kernel
+         during SIGKILL reclaim, which can stall teardown in uninterruptible
+-        sleep for tens of seconds. Idempotent. (Only the host_register path
+-        needs this; npu/musa pin_memory buffers are freed by torch.)
++        sleep for tens of seconds. Idempotent. PyTorch releases its own pinned
++        allocations when their last storage reference is dropped.
+         """
+         if getattr(self, "_destroyed", False):
+             return
+diff --git a/python/sglang/srt/mem_cache/pool_host/common.py b/python/sglang/srt/mem_cache/pool_host/common.py
+index 6b8ff2f82c75db92351fb32329978c3391fe130d..cbc0ee19d4ab0ff6bfee2e4e2a45a5db50ad5f68 100644
+--- a/python/sglang/srt/mem_cache/pool_host/common.py
++++ b/python/sglang/srt/mem_cache/pool_host/common.py
+@@ -295,7 +295,6 @@ def _cuda_host_unregister_ranges(
+ 
+ 
+ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
+-    cudart = torch.cuda.cudart()
+     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+     if registered_ranges is None:
+         # Compatibility for buffers registered before range metadata was added.
+@@ -306,7 +305,7 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
+         return
+ 
+     remaining_ranges = _cuda_host_unregister_ranges(
+-        cudart, registered_ranges, operation="host-pool destroy"
++        torch.cuda.cudart(), registered_ranges, operation="host-pool destroy"
+     )
+     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
+     if not remaining_ranges:
+@@ -538,6 +537,36 @@ def alloc_with_pin_memory(
+     return buffer
+ 
+ 
++def _uses_cuda_host_alloc(
++    allocator: HostTensorAllocator | type[HostTensorAllocator],
++) -> bool:
++    # ROCm also reports the torch device type as "cuda". Storage allocators may
++    # own shared mappings or registered transfer buffers that cannot be replaced.
++    return (
++        torch.version.cuda is not None
++        and (allocator is HostTensorAllocator or type(allocator) is HostTensorAllocator)
++        and envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.get()
++    )
++
++
++def _alloc_cuda_host_memory(
++    dims: tuple,
++    dtype: torch.dtype,
++    device: str,
++    pin_memory: bool,
++    allocator: HostTensorAllocator,
++    registration_granularity_bytes: int | None = None,
++) -> torch.Tensor:
++    if _uses_cuda_host_alloc(allocator):
++        buffer = torch.empty(dims, dtype=dtype, device=device, pin_memory=pin_memory)
++        # PyTorch owns the storage, including while per-layer views are live.
++        setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, [])
++        return buffer
++    return alloc_with_host_register(
++        dims, dtype, device, pin_memory, allocator, registration_granularity_bytes
++    )
++
++
+ def alloc_with_pin_memory_npu(
+     dims: tuple,
+     dtype: torch.dtype,
+@@ -645,6 +674,7 @@ def make_kernel_ptr_table(
+ ALLOC_MEMORY_FUNCS = defaultdict(
+     lambda: alloc_with_host_register,
+     {
++        "cuda": _alloc_cuda_host_memory,
+         "npu": alloc_with_pin_memory_npu,
+         "musa": alloc_with_pin_memory,
+         "xpu": alloc_with_pin_memory_xpu,
+@@ -652,7 +682,10 @@ ALLOC_MEMORY_FUNCS = defaultdict(
+ )
+ 
+ 
+-def device_uses_allocator(device: Union[str, torch.device]) -> bool:
++def device_uses_allocator(
++    device: Union[str, torch.device],
++    allocator: HostTensorAllocator | type[HostTensorAllocator],
++) -> bool:
+     """Whether allocations for ``device`` go through the HostTensorAllocator.
+ 
+     npu/musa allocate with torch.empty(pin_memory=True) and never see it.
+@@ -664,4 +697,7 @@ def device_uses_allocator(device: Union[str, torch.device]) -> bool:
+         key = device.type
+     else:
+         key = str(device).partition(":")[0]
+-    return ALLOC_MEMORY_FUNCS[key] is alloc_with_host_register
++    alloc_func = ALLOC_MEMORY_FUNCS[key]
++    if alloc_func is _alloc_cuda_host_memory:
++        return not _uses_cuda_host_alloc(allocator)
++    return alloc_func is alloc_with_host_register
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 3847368afc0270f392ca1ee1e0ec379197a9e51b..db117db33eaddb906750eae00c41e27e5235df33 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -2127,6 +2127,12 @@ class ModelRunner:
+                 and self.decode_cuda_graph_runner
+                 and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
+             )
++            stager = self.ngram_embedding_manager.engram_stager
++            if stager is not None:
++                from sglang.srt.layers.engram_staging import EngramPrivateStager
++
++                if isinstance(stager, EngramPrivateStager):
++                    stager.stage_forward(forward_batch, replay=can_run_graph)
+ 
+             if (
+                 forward_batch.forward_mode.is_decode()
+diff --git a/python/sglang/srt/models/deepseek_common/moe_transport.py b/python/sglang/srt/models/deepseek_common/moe_transport.py
+index 3d108bc8b42b29431f6b0e85bc5b673bb68583dc..14fdf555ae76b1bc7481a30a99a517339ba5c772 100644
+--- a/python/sglang/srt/models/deepseek_common/moe_transport.py
++++ b/python/sglang/srt/models/deepseek_common/moe_transport.py
+@@ -33,7 +33,7 @@ from sglang.srt.layers.moe import (
+     get_moe_ascend_ops_config,
+     should_use_dp_reduce_scatterv,
+ )
+-from sglang.srt.runtime_context import get_forward, get_parallel
++from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
+ from sglang.srt.utils import get_bool_env_var, is_hip
+ 
+ _is_hip = is_hip()
+@@ -510,7 +510,10 @@ def _tbo_run_moe(layer, hidden, batch, do_shared_local):
+         # micro-batch together and no kernel launches on zero rows.
+         return hidden
+     global_ids = batch._tbo_global_input_ids
+-    with get_forward().scoped(mlp_reduce_scatter=True):
++    # TBO has already gathered the attention-DP rows for this MoE operand.
++    with get_forward().scoped(
++        mlp_reduce_scatter=True, lora_batch_layout=LoRABatchLayout.TP_GLOBAL
++    ):
+         return layer.mlp(
+             hidden,
+             batch,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 1a1dd63cf7ebc5c249780d9e2d400a13ebd5fc6d..2246d1af4bc508fe3a33a786716c85978a904b9b 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -3,6 +3,7 @@ from __future__ import annotations
+ import concurrent.futures
+ import functools
+ import logging
++import re
+ import time
+ from array import array
+ from contextlib import contextmanager, nullcontext
+@@ -133,6 +134,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+     VocabParallelEmbedding,
+ )
++from sglang.srt.lora.layers import (
++    BaseLayerWithLoRA,
++    ColumnParallelLinearWithLoRA,
++    unwrap_lora_layer,
++)
+ from sglang.srt.managers.mm_utils import (
+     embed_mm_inputs,
+     pad_mm_tokens,
+@@ -217,6 +223,7 @@ from sglang.srt.runtime_context import (
+     get_device,
+     get_exec,
+     get_forward,
++    get_lora,
+     get_parallel,
+     get_platform,
+ )
+@@ -1013,6 +1020,12 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
+ )
+ 
+ 
++def _fuse_wqa_wkv(requested: Optional[bool] = None) -> bool:
++    # Construction and checkpoint loading must agree on the two adapter targets.
++    fuse = envs.SGLANG_OPT_FUSE_WQA_WKV.get() if requested is None else requested
++    return fuse and not get_lora().enable_lora
++
++
+ class MqaAttentionBase(nn.Module):
+     # Class-level defaults for subclasses that read them without running __init__.
+     wo_a_fp8: bool = False
+@@ -1073,9 +1086,7 @@ class MqaAttentionBase(nn.Module):
+         assert self.head_dim == config.head_dim
+         assert config.num_key_value_heads == 1
+ 
+-        fuse: bool = (
+-            envs.SGLANG_OPT_FUSE_WQA_WKV.get() if fuse_wqa_wkv is None else fuse_wqa_wkv
+-        )
++        fuse = _fuse_wqa_wkv(fuse_wqa_wkv)
+         fp8: bool = (
+             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
+         )
+@@ -1283,6 +1294,8 @@ class MqaAttentionBase(nn.Module):
+     ) -> Optional[torch.Tensor]:
+         """Rope table when the fp8 unified_kv decode (aiter FlyDSL) should also
+         do the inverse RoPE and the wo_a mxfp8 quant; else None."""
++        if isinstance(self.wo_a, ColumnParallelLinearWithLoRA):
++            return None  # The adapter needs the BF16 row after inverse RoPE.
+         mode = forward_batch.forward_mode
+         if q_rope is None or not (mode.is_decode() or mode.is_target_verify()):
+             return None
+@@ -1773,6 +1786,9 @@ class MQALayer(MqaAttentionBase):
+         self, q: torch.Tensor
+     ) -> Tuple[torch.Tensor, torch.Tensor | Mxfp8SwizzledInput]:
+         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
++        if isinstance(self.wq_b, BaseLayerWithLoRA):
++            q = self.q_norm(q)
++            return q, q
+         if _is_hip:
+             return _hip.q_norm_for_wq_b(self, q)
+         method = self.wq_b.quant_method
+@@ -2737,7 +2753,11 @@ class MQALayer(MqaAttentionBase):
+                     # Other MXFP8 backends may share mutable GEMM workspace.
+                     and (
+                         _is_gfx95_supported
+-                        or getattr(self.wq_b.quant_method, "mxfp8_dense_backend", None)
++                        or getattr(
++                            getattr(self.wq_b, "quant_method", None),
++                            "mxfp8_dense_backend",
++                            None,
++                        )
+                         == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+                     )
+                 )
+@@ -3006,6 +3026,11 @@ class MQALayer(MqaAttentionBase):
+         return self._project_wo_b(o, defer_all_reduce)
+ 
+     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
++        grouped_lora = isinstance(self.wo_a, ColumnParallelLinearWithLoRA)
++        # wo_a's grouped delta reads the post-RoPE input. wo_b's row-parallel
++        # delta reads the combined BF16 result before the base GEMM quantizes it.
++        wo_a_base = unwrap_lora_layer(self.wo_a)
++        wo_b_needs_bf16 = grouped_lora or isinstance(self.wo_b, BaseLayerWithLoRA)
+         if wo_a_quant_freqs is not None:
+             # the decode already returned the wo_a mxfp8 (codes, scales)
+             G = self.n_local_groups
+@@ -3018,6 +3043,7 @@ class MQALayer(MqaAttentionBase):
+             self.wo_a_fp8
+             and _wo_a_fp8_mxscale_fused_invrope is not None
+             and not _is_npu
++            and not grouped_lora
+         ):
+             # ROCm gfx950 fused path: inverse-RoPE + per-token-group mxfp8 quant
+             # in one aiter kernel on the pre-view [T,H,Dh] output, then the a8w8
+@@ -3036,14 +3062,19 @@ class MQALayer(MqaAttentionBase):
+             )
+         else:
+             fuse_mxfp8_quant = (
+-                self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
++                self.use_flashinfer_mxfp8_wo_b
++                and not get_forward().sp_active
++                and not wo_b_needs_bf16
+             )
+             fuse_rope_wo_a = (
+-                self.use_fused_wo_a and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
++                self.use_fused_wo_a
++                and not grouped_lora
++                and 0 < o.shape[0] <= _FUSED_WO_A_MAX_TOKENS
+             )
+ 
+             fuse_rope_quant = (
+                 self.use_fused_rope_quant
++                and not grouped_lora
+                 and not is_in_breakable_cuda_graph()
+                 and inv_rope is None
+                 and o.shape[-1] == 512
+@@ -3072,6 +3103,7 @@ class MQALayer(MqaAttentionBase):
+                 )
+ 
+             o = o.view(o.shape[0], self.n_local_groups, -1)
++            wo_a_input = o
+ 
+             if fuse_rope_wo_a:
+                 wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+@@ -3089,12 +3121,12 @@ class MQALayer(MqaAttentionBase):
+                 )
+                 o = torch_npu.npu_transpose_quant_batchmatmul(
+                     o,
+-                    self.wo_a.weight,
++                    wo_a_base.weight,
+                     dtype=torch.bfloat16,
+                     bias=None,
+                     group_sizes=(0, 0, 32),
+                     x1_scale=o_scale.view(torch.float8_e8m0fnu),
+-                    x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
++                    x2_scale=wo_a_base.weight_scale_inv.view(torch.float8_e8m0fnu),
+                     perm_x1=(1, 0, 2),
+                     perm_x2=(0, 1, 2),
+                     perm_y=(1, 0, 2),
+@@ -3106,8 +3138,8 @@ class MQALayer(MqaAttentionBase):
+                 T, G, D = o.shape
+                 o = _wo_a_fp8_mxscale(
+                     o,
+-                    self.wo_a.weight.view(G, self.o_lora_rank, D),
+-                    self.wo_a.weight_scale_inv.data,
++                    wo_a_base.weight.view(G, self.o_lora_rank, D),
++                    wo_a_base.weight_scale_inv.data,
+                 )
+             elif self.wo_a_fp8:
+                 T, G, D = o.shape
+@@ -3137,12 +3169,12 @@ class MQALayer(MqaAttentionBase):
+                 o = _fp8_wo_a_einsum(
+                     o_fp8,
+                     o_s,
+-                    self.wo_a.weight.view(G, R, D),
+-                    self.wo_a.weight_scale_inv.data,
++                    wo_a_base.weight.view(G, R, D),
++                    wo_a_base.weight_scale_inv.data,
+                     recipe=recipe,
+                 )
+             else:
+-                wo_a_weight = getattr(self.wo_a, "weight", None)
++                wo_a_weight = getattr(wo_a_base, "weight", None)
+                 if wo_a_weight is not None:
+                     if (
+                         _NPU_BF16_WO_A_GEMM
+@@ -3166,17 +3198,22 @@ class MQALayer(MqaAttentionBase):
+                             is_prefill=forward_batch.forward_mode.is_extend_without_speculative(),
+                             fast_path=self.is_dsv41,
+                             fuse_mxfp8_quant=fuse_mxfp8_quant,
+-                            fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
++                            fp8_grid=_is_hip
++                            and not wo_b_needs_bf16
++                            and _hip.wo_a_emits_fp8_grid(self),
+                             emit_fp8=_is_hip
++                            and not wo_b_needs_bf16
+                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
+                         )
+                 else:
+                     o = _apply_gguf_grouped_wo_a(
+                         o,
+-                        self.wo_a.qweight,
+-                        self.wo_a.qweight_type.weight_type,
++                        wo_a_base.qweight,
++                        wo_a_base.qweight_type.weight_type,
+                         self.o_lora_rank,
+                     )
++            if grouped_lora:
++                o = self.wo_a.apply_grouped_lora(o, wo_a_input)
+ 
+         return o
+ 
+@@ -3190,7 +3227,7 @@ class MQALayer(MqaAttentionBase):
+                 or (
+                     self.attn_tp_size == get_parallel().tp_size
+                     and self.wo_b.reduce_results
+-                    and not self.wo_b.use_decode_attn_tp
++                    and not unwrap_lora_layer(self.wo_b).use_decode_attn_tp
+                 )
+             )
+             and not should_skip_mlp_all_reduce()
+@@ -4818,6 +4855,39 @@ class DeepseekV4ForCausalLM(
+     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
+ ):
+     supports_cuda_vmm_feature_transport = True
++    grouped_lora_modules = frozenset({"wo_a"})
++    _lora_module_pattern = re.compile(
++        r"model\.layers\.\d+\.(?:self_attn\.(?:wq_a|wq_b|wkv|wo_a|wo_b)"
++        r"|mlp\.shared_experts\.(?:gate_up_proj|down_proj))"
++    )
++
++    def should_apply_lora(self, module_name: str) -> bool:
++        # The indexer, compressor and Engram reuse wq_b and wkv leaf names.
++        return self._lora_module_pattern.fullmatch(module_name) is not None
++
++    @staticmethod
++    def get_lora_target_module_name(name: str) -> str:
++        parent, _, leaf = name.rpartition(".")
++        if parent.rsplit(".", 1)[-1] == "shared_experts":
++            return {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}.get(
++                leaf, name
++            )
++        return name
++
++    def get_hidden_dim(self, module_name: str, layer_idx: int) -> Tuple[int, int]:
++        config = self.config
++        head_width = config.num_attention_heads * config.head_dim
++        output_width = config.o_groups * config.o_lora_rank
++        shared_width = config.moe_intermediate_size * config.n_shared_experts
++        return {
++            "wq_a": (config.hidden_size, config.q_lora_rank),
++            "wq_b": (config.q_lora_rank, head_width),
++            "wkv": (config.hidden_size, config.head_dim),
++            "wo_a": (head_width // config.o_groups, output_width),
++            "wo_b": (output_width, config.hidden_size),
++            "gate_up_proj": (config.hidden_size, 2 * shared_width),
++            "down_proj": (shared_width, config.hidden_size),
++        }[module_name]
+ 
+     @classmethod
+     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
+@@ -5050,6 +5120,8 @@ class DeepseekV4ForCausalLM(
+         """V4 only fuses when explicitly asked to, and then the checkpoint must
+         carry exactly one shared expert. Asked by the loader before any layer is
+         built."""
++        if get_lora().enable_lora:
++            return "LoRA attaches to the shared expert's gate/up and down projections."
+         # Need to disable if quant precision mismatch, even if
+         # --enforce-shared-experts-fusion is specified
+         if quant_blocks_shared_experts_fusion(quant_config):
+@@ -5536,7 +5608,7 @@ class DeepseekV4ForCausalLM(
+         cache_compressor_weight = {}
+         COMPRESSOR_PART = ".compressor.w"
+ 
+-        fuse_wqa_wkv = envs.SGLANG_OPT_FUSE_WQA_WKV.get()
++        fuse_wqa_wkv = _fuse_wqa_wkv()
+         cache_wqkv_a_weight: dict[str, dict[str, torch.Tensor]] = {}
+         skipped_by_group: dict[str, int] = {}
+         # V4 checkpoints must load every compressor / indexer tensor.
+diff --git a/test/manual/layers/test_engram_private_gpu.py b/test/manual/layers/test_engram_private_gpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..07a7f3926abf78f592c231d7c75968f60ef5271c
+--- /dev/null
++++ b/test/manual/layers/test_engram_private_gpu.py
+@@ -0,0 +1,119 @@
++"""Check TD-private Engram against full device tables on a real TP2 process group.
++
++    torchrun --standalone --nproc-per-node=2 test/manual/layers/test_engram_private_gpu.py
++"""
++
++import os
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import torch
++
++from sglang.kernels.ops.embeddings.engram_gather import engram_gather
++from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
++from sglang.srt.distributed.parallel_state import (
++    destroy_distributed_environment,
++    destroy_model_parallel,
++    graph_capture,
++    init_distributed_environment,
++    initialize_model_parallel,
++)
++from sglang.srt.layers.engram_staging import EngramPrivateStager
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.test.test_utils import publish_build_topology
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "registered/unit/layers"))
++from test_engram_private import LAYOUT, load_tables, tiny_hasher
++
++
++def validate(mxfp4, device):
++    embeds, tables = load_tables(mxfp4)
++    tables = [(w.to(device), s.to(device)) for w, s in tables]
++    hasher = tiny_hasher(device)
++    capacity = 18
++    stager = EngramPrivateStager(hasher, embeds, device, capacity)
++
++    def reference(i, ids):
++        weight, scale = tables[i]
++        out = embeds[i].new_rows(ids)
++        engram_gather(
++            weight.data_ptr(), scale.data_ptr(), ids.contiguous().view(-1),
++            out.view(-1, LAYOUT.head_dim), LAYOUT.head_dim, FP8_BLOCK_SIZE,
++            row_hi=weight.shape[0], mxfp4=mxfp4,
++        )
++        return out
++
++    # Host-known extend records and their event cross the scheduler/forward streams.
++    tokens = [2, 5, 7, 3]
++    extend = SimpleNamespace(
++        forward_mode=ForwardMode.EXTEND, reqs=[SimpleNamespace(full_untruncated_fill_ids=tokens)],
++        prefix_lens=[0], extend_lens=[len(tokens)], encoder_swa_reset=None,
++    )
++    staged = stager.stage(extend)
++    windows = stager._windows(extend)
++    ids, _ = hasher.hash_windows(*windows)
++    for i, e in enumerate(embeds):
++        padded_ids = torch.zeros(7, ids.shape[-1], dtype=ids.dtype, device=device)
++        result = e.private_lookup(padded_ids, i, staged)
++        assert torch.equal(result[:len(tokens)], reference(i, ids[:, i].to(device)))
++        assert not result[len(tokens):].any()
++
++    # DSPARK gamma=5 verifies six tokens per request, including the bonus token.
++    for mode, width in ((ForwardMode.DECODE, 1), (ForwardMode.TARGET_VERIFY, 6)):
++        count = 3 * width
++        indices = torch.empty(count, ids.shape[-1], dtype=ids.dtype, device=device)
++
++        def forward():
++            return [e.private_lookup(indices, i, None) for i, e in enumerate(embeds)]
++
++        stream = torch.cuda.Stream(device)
++        stream.wait_stream(torch.cuda.current_stream())
++        graph = torch.cuda.CUDAGraph()
++        with graph_capture(stream=stream):
++            forward()
++            with torch.cuda.graph(graph, stream=stream):
++                output = forward()
++        torch.cuda.current_stream().wait_stream(stream)
++        for step, bs in enumerate((3, 1, 2, 3)):
++            n = bs * width
++            inp = (torch.arange(n, device=device) + 1 + step * 3) % 16
++            batch = SimpleNamespace(
++                input_ids=inp, req_pool_indices=torch.arange(bs, device=device),
++                positions=torch.arange(n, device=device) % width + 7,
++                forward_mode=mode, engram_staged_rows=None, ragged_verify_layout=None,
++                out_cache_loc=torch.arange(1, n + 1, device=device),
++                spec_info=SimpleNamespace(draft_token_num=width),
++            )
++            before = hasher.history.clone()
++            stager.stage_forward(batch, replay=True)
++            assert torch.equal(hasher.history, before)
++            expected_ids = hasher(inp, batch)
++            graph.replay()
++            for i, rows in enumerate(output):
++                assert torch.equal(rows[:n], reference(i, expected_ids[:, i])), (mode, bs, i)
++    stager.pool.shutdown()
++
++
++def main():
++    rank = int(os.environ["RANK"])
++    assert int(os.environ["WORLD_SIZE"]) == 2, "requires two CUDA ranks"
++    local_rank = int(os.environ["LOCAL_RANK"])
++    device = torch.device("cuda", local_rank)
++    torch.cuda.set_device(device)
++    init_distributed_environment(world_size=2, rank=rank, local_rank=local_rank)
++    publish_build_topology(world_rank=rank, tp_size=2, ep_size=2)
++    initialize_model_parallel(backend="nccl")
++    try:
++        for mxfp4 in (False, True):
++            validate(mxfp4, device)
++        torch.cuda.synchronize(device)
++        if rank == 0:
++            print("TP2 cpu_private Engram passed FP8 and MXFP4 eager and CUDA graph comparisons")
++    finally:
++        destroy_model_parallel()
++        destroy_distributed_environment()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/test/registered/unit/layers/test_engram_private.py b/test/registered/unit/layers/test_engram_private.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..36c1fbccc75dd99a1c9b13de8826f56da05594f5
+--- /dev/null
++++ b/test/registered/unit/layers/test_engram_private.py
+@@ -0,0 +1,120 @@
++"""CPU tests for TD-private Engram table loading, shard ownership and history."""
++
++import mmap
++import unittest
++from concurrent.futures import ThreadPoolExecutor
++from types import SimpleNamespace
++
++import torch
++from tokenizers import Tokenizer
++from tokenizers.models import WordLevel
++from transformers import PreTrainedTokenizerFast
++
++from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
++from sglang.srt.arg_groups.engram_config import EngramConfig
++from sglang.srt.layers.engram import EngramEmbedding, EngramHasher, EngramLayout
++from sglang.srt.layers.engram_staging import EngramPrivateStager
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.srt.runtime_context import get_context
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase, published_topology
++
++register_cpu_ci(est_time=10, suite="base-a-test-cpu")
++
++LAYOUT = EngramLayout(
++    max_ngram_size=4,
++    layer_ids=(1, 14),
++    num_embeddings=(112, 252),
++    primes=(((11, 13), (17, 19), (23, 29)), ((31, 37), (41, 43), (47, 53))),
++    n_heads=2,
++    head_dim=128,
++)
++
++
++def tiny_hasher(device):
++    vocab = {str(i): i for i in range(16)}
++    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab)))
++    hasher = EngramHasher(LAYOUT, tokenizer, 0, len(vocab)).to(device)
++    hasher.init_history(16, device)
++    return hasher
++
++
++def load_tables(mxfp4):
++    """Use identical checkpoint tensors on every rank, including nonuniform scales."""
++    get_context().override("test", engram_config=EngramConfig.from_dict({"placement": "cpu_private"}))
++    gen = torch.Generator().manual_seed(147)
++    tables, embeds = [], []
++    for i, rows in enumerate(LAYOUT.num_embeddings):
++        embed = EngramEmbedding(rows, LAYOUT.head_dim, LAYOUT.layer_ids[i], LAYOUT.column_bounds(i), mxfp4=mxfp4)
++        if mxfp4:
++            weight = torch.randint(256, (rows, embed.row_bytes), dtype=torch.uint8, generator=gen)
++        else:
++            weight = torch.randn(rows, embed.dim, generator=gen).to(torch.float8_e4m3fn)
++        scale = torch.randint(100, 141, (rows, embed.dim // FP8_BLOCK_SIZE), dtype=torch.uint8, generator=gen)
++        scale[0, 0] = 0
++        scale = scale.view(torch.float8_e8m0fnu)
++        embed.weight.weight_loader(embed.weight, weight)
++        embed.scale.weight_loader(embed.scale, scale)
++        embeds.append(embed)
++        tables.append((weight, scale))
++    return embeds, tables
++
++
++class TestEngramPrivate(CustomTestCase):
++    def test_placement_and_collective(self):
++        private = {"placement": "cpu_private"}
++        expected = EngramConfig(placement="cpu_private")
++        self.assertEqual(EngramConfig.from_dict(private), expected)
++        self.assertEqual(EngramConfig.from_dict({**private, "lookup": "collective"}), expected)
++        self.assertEqual(EngramConfig.from_dict({**private, "lookup": "all_reduce"}).lookup, "all_reduce")
++        for key, value in (("replication", "per_node"), ("replication", "group_shards"),
++                           ("lookup", "peer_read"), ("lookup", "reduce_scatter"), ("lookup", "all_to_all")):
++            with self.subTest(value=value), self.assertRaisesRegex(ValueError, value):
++                EngramConfig.from_dict({**private, key: value})
++
++    @unittest.skipUnless(hasattr(mmap, "MADV_HUGEPAGE"), "Linux anonymous mappings")
++    def test_host_shards_and_gather(self):
++        for rank in (0, 1):
++            with published_topology(tp_size=2, ranks={"world_rank": rank}):
++                for mxfp4 in (False, True):
++                    embeds, tables = load_tables(mxfp4)
++                    for embed in embeds:
++                        self.assertIsNone(embed.host_table.device_ptr)
++                        self.assertFalse(embed.records.is_pinned())
++                        self.assertEqual(embed.host_table.nbytes, embed.records.numel())
++                        self.assertEqual(embed.weight.data_ptr(), embed.records.data_ptr())
++                        self.assertEqual(embed.lookup, "all_reduce")
++                    for n in (13, 513):
++                        hasher = tiny_hasher("cpu")
++                        tokens = torch.arange(n * 4).view(n, 4) % 16
++                        ids, _ = hasher.hash_windows(tokens, torch.zeros_like(tokens, dtype=torch.bool))
++                        stager = EngramPrivateStager.__new__(EngramPrivateStager)
++                        stager.embeds = embeds
++                        stager.col_lo, stager.cols = rank * 3, 3
++                        stager.record = embeds[0].records.shape[1]
++                        stager.row_starts = {"cpu": torch.tensor([e.row_start for e in embeds]).view(1, -1, 1)}
++                        stager.threads, stager.inline_tokens = 4, 512
++                        out = torch.empty(stager._shape(n), dtype=torch.uint8)
++                        with ThreadPoolExecutor(4) as pool:
++                            stager.pool = pool if n > 512 else None
++                            stager.gather(stager.local_ids(ids), out)
++                        for i, (weight, scale) in enumerate(tables):
++                            all_records = torch.cat((weight.view(torch.uint8), scale.view(torch.uint8)), dim=1)
++                            want = all_records[ids[:, i, stager.col_lo : stager.col_lo + stager.cols]]
++                            self.assertTrue(torch.equal(out[:, i], want))
++
++    def test_hash_peek_preserves_decode_history(self):
++        hasher = tiny_hasher("cpu")
++        hasher.history[:2] = torch.tensor([[0, 1, 2], [2, 3, 4]])
++        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE, req_pool_indices=torch.arange(2),
++                                positions=torch.tensor([4, 6]), out_cache_loc=torch.tensor([3, 0]))
++        tokens = torch.tensor([5, 7])
++        history = hasher.history.clone()
++        peek = hasher(tokens, batch, commit=False)
++        self.assertTrue(torch.equal(history, hasher.history))
++        self.assertTrue(torch.equal(peek, hasher(tokens, batch)))
++        self.assertEqual(hasher.history[:2].tolist(), [[1, 2, 5], [2, 3, 4]])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py b/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3cbebead919b6e66f8a7425fc27238f21621cf4
+--- /dev/null
++++ b/test/registered/unit/lora/test_deepseek_v4_adapter_loading.py
+@@ -0,0 +1,151 @@
++"""Load the pinned :unc PEFT layout into both TP2/EP2 ranks, at reduced width."""
++
++import json
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++import torch
++from safetensors.torch import save_file
++from torch import nn
++
++from sglang.srt.configs.load_config import LoadConfig
++from sglang.srt.layers.linear import (
++    ColumnParallelLinear,
++    ReplicatedLinear,
++    RowParallelLinear,
++)
++from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
++from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
++from sglang.srt.lora.lora import LoRAAdapter
++from sglang.srt.lora.lora_config import LoRAConfig
++from sglang.srt.lora.lora_manager import LoRAManager
++from sglang.srt.lora.mem_pool import LoRAMemoryPool
++from sglang.srt.lora.utils import get_normalized_target_modules
++from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
++
++# PhalaCloud/DeepSeek-V4.1-Flash-1017-Uncensored-LoRA @ 1ae3dff7.
++PEFT = {
++    "peft_type": "LORA",
++    "r": 45,
++    "lora_alpha": 45,
++    "target_modules": ["attn.wq_b", "down_proj", "wkv", "wo_b", "wq_a"],
++}
++
++
++def _model(group):
++    model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
++    nn.Module.__init__(model)
++    model.config = SimpleNamespace(
++        num_hidden_layers=1, hidden_size=16, q_lora_rank=12, head_dim=4,
++        num_attention_heads=4, o_groups=2, o_lora_rank=4,
++        n_shared_experts=1, n_routed_experts=4, moe_intermediate_size=10,
++    )
++    model.model = nn.Module()
++    layer = nn.Module()
++    model.model.layers = nn.ModuleList([layer])
++    attn = layer.self_attn = nn.Module()
++    attn.wq_a = ReplicatedLinear(16, 12, bias=False)
++    attn.wkv = ReplicatedLinear(16, 4, bias=False)
++    with patch("sglang.srt.layers.linear._resolve_linear_group", return_value=group):
++        attn.wq_b = ColumnParallelLinear(12, 16, bias=False)
++        attn.wo_b = RowParallelLinear(8, 16, bias=False)
++    attn.indexer = nn.Module()
++    attn.indexer.wq_b = ReplicatedLinear(12, 4, bias=False)
++    layer.mlp = nn.Module()
++    shared = layer.mlp.shared_experts = nn.Module()
++    with patch("sglang.srt.layers.linear._resolve_linear_group", return_value=None):
++        shared.down_proj = RowParallelLinear(10, 16, bias=False)
++    routed = layer.mlp.experts = FusedMoE.__new__(FusedMoE)
++    nn.Module.__init__(routed)
++    routed.moe_runner_config = SimpleNamespace(is_gated=True)
++    return model
++
++
++@pytest.mark.parametrize("rank", [0, 1])
++def test_pinned_adapter_loads_into_rank_local_buffers(tmp_path, rank):
++    model = _model(SimpleNamespace(rank_in_group=rank, world_size=2))
++    (tmp_path / "adapter_config.json").write_text(json.dumps(PEFT))
++    config = LoRAConfig(str(tmp_path))
++    manager = LoRAManager.__new__(LoRAManager)
++    manager.configs = {"unc": config}
++    manager.base_model = model
++    manager.base_hf_config = model.config
++    manager.lora_added_tokens_size = None
++    manager.lora_backend = TritonLoRABackend(1, torch.device("cuda"))
++    manager.init_lora_shapes()
++    targets = {"wq_b", "down_proj", "wkv", "wo_b", "wq_a"}
++    assert manager.target_modules == targets
++    assert manager.max_lora_rank == 45
++    manager.init_lora_modules()
++    assert {n.rsplit(".", 1)[-1] for n in manager.lora_modules[0]} == targets
++    assert len(manager.lora_modules[0]) == len(targets)
++    assert isinstance(model.model.layers[0].self_attn.indexer.wq_b, ReplicatedLinear)
++
++    weights = {}
++    reference = {}
++    for target in sorted(targets):
++        width, out = model.get_hidden_dim(target, 0)
++        path = "mlp.shared_experts" if target == "down_proj" else "attn"
++        prefix = f"base_model.model.layers.0.{path}.{target}"
++        a = torch.arange(45 * width, dtype=torch.float32).reshape(45, width)
++        b = torch.arange(out * 45, dtype=torch.float32).reshape(out, 45)
++        weights[f"{prefix}.lora_A.weight"] = a
++        weights[f"{prefix}.lora_B.weight"] = b
++        reference[target] = (
++            a.chunk(2, dim=1)[rank] if target == "wo_b" else a,
++            b.chunk(2, dim=0)[rank] if target == "wq_b" else b,
++        )
++    adapter = LoRAAdapter(
++        "unc", config, model.config,
++        LoadConfig(model_loader_extra_config={"enable_multithread_load": False}),
++        manager.lora_backend, model,
++    )
++    if rank == 0:
++        save_file(weights, str(tmp_path / "adapter_model.safetensors"))
++        loader_config = SimpleNamespace(
++            weight_loader_disable_mmap=False, weight_loader_prefetch_checkpoints=False,
++            weight_loader_prefetch_num_threads=1, weight_loader_drop_cache_after_load=False,
++        )
++        with (
++            patch("sglang.srt.model_loader.loader.get_server_args", return_value=None),
++            patch("sglang.srt.model_loader.loader.get_model", return_value=loader_config),
++        ):
++            adapter.initialize_weights()
++    else:
++        adapter.initialize_weights_from_tensors(weights)
++
++    parallel = SimpleNamespace(
++        tp_size=2, tp_rank=rank, attn_tp_size=2,
++        moe_ep_size=2, moe_ep_rank=rank, moe_tp_size=1, moe_tp_rank=0,
++    )
++    with patch("sglang.srt.lora.mem_pool.get_parallel", return_value=parallel):
++        pool = LoRAMemoryPool(
++            base_hf_config=model.config, max_loras_per_batch=1, dtype=torch.float32,
++            max_lora_rank=45, target_modules=manager.target_modules, base_model=model,
++            eviction_policy="lru", lora_added_tokens_size=0, lora_layer_ids=[0],
++            has_embed_tokens_lora=False, has_lm_head_lora=False, strict_loading=True,
++        )
++    assert pool.can_support(config)
++    assert pool.A_buffer.keys() == pool.B_buffer.keys() == targets
++    pool.load_lora_weight_to_buffer("unc", 0, adapter, manager.lora_modules, None, None)
++    for target, (a, b) in reference.items():
++        torch.testing.assert_close(pool.A_buffer[target][0][0], a)
++        torch.testing.assert_close(pool.B_buffer[target][0][0], b)
++
++
++def test_checkpoint_aliases_and_indexer_namespace():
++    assert get_normalized_target_modules(
++        ["mlp.shared_experts.w1", "mlp.shared_experts.w2", "mlp.shared_experts.w3"],
++        DeepseekV4ForCausalLM,
++    ) == {"gate_up_proj", "down_proj"}
++    assert get_normalized_target_modules(["wq_b", "indexer.wq_b", "attn.wq_b"]) == {
++        "indexer.wq_b", "wq_b",
++    }
++
++
++if __name__ == "__main__":
++    raise SystemExit(pytest.main([__file__]))
+diff --git a/test/registered/unit/lora/test_grouped_wo_a_lora.py b/test/registered/unit/lora/test_grouped_wo_a_lora.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f873cc8ada2d0baf0bbbe1cc0bfa198e6772ed8
+--- /dev/null
++++ b/test/registered/unit/lora/test_grouped_wo_a_lora.py
+@@ -0,0 +1,121 @@
++"""Numerical coverage for the Triton grouped wo_a path and its live graph routes."""
++
++import sys
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from sglang.srt.layers.linear import ColumnParallelLinear
++from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
++from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
++from sglang.srt.model_executor.forward_mode import ForwardMode
++from sglang.test.ci.ci_register import register_cuda_ci
++
++register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
++
++
++@pytest.mark.skipif(
++    not torch.cuda.is_available() or torch.version.hip is not None,
++    reason="requires CUDA Triton kernels",
++)
++@pytest.mark.parametrize("mode", ["eager", "prefill_graph", "decode_graph"])
++def test_grouped_lora_matches_token_and_group_reference(mode):
++    # TP-local views can have gaps between tokens, even with a single local group.
++    groups, capacity, width, out = 1 if mode == "eager" else 4, 41, 33, 23
++    max_rank = 45 if mode == "eager" else 64
++    ranks, scales = [0, 45, 17], [0.0, 0.5, -0.25]
++    slots, dtype = len(ranks), torch.bfloat16
++    rng = torch.Generator().manual_seed(42)
++
++    def values(*shape):
++        return torch.randint(-2, 3, shape, generator=rng).to(dtype) / 8
++
++    a = values(slots, max_rank, width)
++    b = values(slots, groups, out, max_rank)
++    for slot, rank in enumerate(ranks):
++        # A padded rank tail or an inactive adapter must never contribute.
++        a[slot, rank:] = float("nan")
++        b[slot, :, :, rank:] = float("nan")
++    backend = TritonLoRABackend(slots, torch.device("cuda"))
++    base_layer = ColumnParallelLinear(
++        width, groups * out, bias=False, parallel_group="replicated"
++    ).cuda()
++    layer = ColumnParallelLinearWithLoRA(base_layer, backend)
++    layer.set_lora_info(a.cuda(), b.flatten(1, 2).cuda())
++    x_cpu = values(capacity, groups + 1, width)
++    x = x_cpu.cuda()[:, :groups]
++    base = values(groups, capacity, out).transpose(0, 1)
++    output = torch.empty_like(base, device="cuda")
++
++    lengths = [2, 17, 1, 5]
++    adapters = [2, 1, 0, 1]
++    if mode == "decode_graph":
++        # Build adapter-sorted segments with a non-identity permutation.
++        adapters = [2, 0, 1, 2, 1] * 5
++        lengths = [1] * len(adapters)
++        backend.init_decode_cuda_graph_batch_info(capacity, num_tokens_per_req=1)
++    elif mode == "prefill_graph":
++        backend.init_prefill_cuda_graph_batch_info(capacity, max_num_requests=4)
++
++    def prepare(lengths, adapters, ranks, scales):
++        if mode == "eager":
++            backend.prepare_lora_token_segments(
++                segment_lens=lengths,
++                weight_indices=adapters,
++                lora_ranks=ranks,
++                scalings=scales,
++            )
++            return
++        decode = mode == "decode_graph"
++        backend.prepare_lora_batch(
++            SimpleNamespace(
++                forward_mode=ForwardMode.DECODE if decode else ForwardMode.EXTEND,
++                batch_size=len(lengths),
++                extend_num_tokens=sum(lengths),
++                extend_seq_lens_cpu=lengths,
++                extend_seq_lens=torch.tensor(lengths, device="cuda", dtype=torch.int32),
++                return_logprob=False,
++            ),
++            weight_indices=adapters,
++            lora_ranks=ranks,
++            scalings=scales,
++            use_cuda_graph=decode,
++            use_prefill_cuda_graph=not decode,
++        )
++
++    if mode != "eager":
++        # Capture a base-only bucket, then change slots, ranks, scales and live length.
++        initial = [1] * capacity if mode == "decode_graph" else [capacity]
++        prepare(initial, [0] * len(initial), [0] * slots, [0.0] * slots)
++        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
++        stream.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(stream):
++            layer.apply_grouped_lora(output, x)
++        with torch.cuda.graph(graph, stream=stream):
++            layer.apply_grouped_lora(output, x)
++        torch.cuda.current_stream().wait_stream(stream)
++
++    prepare(lengths, adapters, ranks, scales)
++    output.copy_(base)
++    if mode == "eager":
++        output = layer.apply_grouped_lora(output, x)
++    else:
++        graph.replay()
++
++    expected = base.clone()
++    start = 0
++    for length, slot in zip(lengths, adapters):
++        rows, rank = slice(start, start + length), ranks[slot]
++        if rank:
++            for group in range(groups):
++                hidden = (x_cpu[rows, group].float() @ a[slot, :rank].float().T).to(dtype)
++                delta = hidden.float() @ b[slot, group, :, :rank].float().T
++                expected[rows, group] += (delta * scales[slot]).to(dtype)
++        start += length
++    # Includes inactive rows and every trailing padding row of the captured bucket.
++    torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
++
++
++if __name__ == "__main__":
++    sys.exit(pytest.main([__file__]))
+diff --git a/test/registered/unit/mem_cache/test_hicache_auto_size.py b/test/registered/unit/mem_cache/test_hicache_auto_size.py
+index 27ed03ee9adc4bb845287b9404f0d36ca5b67def..9704ead231501832ce5370d3d08b57583d4d13b3 100644
+--- a/test/registered/unit/mem_cache/test_hicache_auto_size.py
++++ b/test/registered/unit/mem_cache/test_hicache_auto_size.py
+@@ -8,9 +8,15 @@ from sglang.srt.arg_groups.overrides import resolution_result
+ from sglang.srt.mem_cache import hicache_auto_size as sizing
+ from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
++from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
++from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
+ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
++from sglang.srt.mem_cache.memory_pool_host import (
++    DeepSeekV4PagedHostPool,
++    DeepSeekV4StateHostPool,
++)
+ from sglang.srt.mem_cache.pool_host import base
+ from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+@@ -152,6 +158,38 @@ class TestHiCacheAutoSize(CustomTestCase):
+         )
+         self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096 + 1024)
+ 
++    def test_explicit_ratio_books_v4_pools_against_one_tp_rank_share(self):
++        page = torch.empty((2, 4096), dtype=torch.uint8)
++        state = DSV4StateBufferInfo(pages=page, ring_size=1, dtype=page.dtype)
++        host = dict(layout="page_first_direct", pin_memory=False)
++        pool = Mock(spec=DeepSeekV4TokenToKVPool, device=page.device)
++        params = Mock()
++        params.token_to_kv_pool_allocator.get_kvcache.return_value = pool
++        host_free = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 2 * (3 * 4096)
++        with (
++            get_context().override_server_args(
++                hicache_ratio=0.25, hicache_host_memory_fraction=None
++            ),
++            patch.object(base, "ranks_per_host", return_value=2),
++            patch.object(
++                base, "available_host_memory_bytes", return_value=host_free
++            ) as sample,
++            patch.object(torch.distributed, "is_initialized", return_value=True),
++            patch.object(sizing, "get_parallel") as parallel,
++            patch.object(torch.distributed, "barrier") as barrier,
++        ):
++            barrier.side_effect = lambda **_: sample.assert_called_once()
++            with sizing.auto_size_hicache(params, None, enabled=True):
++                barrier.assert_called_once_with(group=parallel().world_group.cpu_group)
++                self.assertEqual(get_memory().hicache_ratio, 0.25)
++                swa = DeepSeekV4PagedHostPool("swa", [page], 4096, 2, 1, **host)
++                c4 = DeepSeekV4StateHostPool("c4_state", [state], 1, 1, **host)
++                self.assertEqual(swa.kv_buffer.nbytes + c4.kv_buffer.nbytes, 3 * 4096)
++                with self.assertRaisesRegex(ValueError, "V4 paged pool c128"):
++                    DeepSeekV4PagedHostPool("c128", [page], 4096, 1, 1, **host)
++            sample.assert_called_once()
++        self.assertIsNone(base._host_memory_budget.get())
++
+     def test_default_ratio_fits_host_budget_and_pools_book_it(self):
+         """With only --enable-hierarchical-cache the default ratio shrinks to the
+         per-rank budget, pools book one snapshot, and an explicit ratio opts out."""
+diff --git a/test/registered/unit/mem_cache/test_hicache_host_register.py b/test/registered/unit/mem_cache/test_hicache_host_register.py
+index 8ae11969aa1472f45dee725bd1fe015e842e3293..a9f7507ffb904da24dd1633fad57e16dd1e1a60d 100644
+--- a/test/registered/unit/mem_cache/test_hicache_host_register.py
++++ b/test/registered/unit/mem_cache/test_hicache_host_register.py
+@@ -435,6 +435,76 @@ class TestHiCacheHostRegister(unittest.TestCase):
+                     ],
+                 )
+ 
++    def test_cuda_host_alloc_uses_torch_storage_and_plain_ram(self):
++        allocator = host_common.HostTensorAllocator()
++        buffer = torch.empty(8, dtype=torch.uint8)
++        with (
++            envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(True),
++            mock.patch.object(torch.version, "cuda", "13.0"),
++            mock.patch.object(torch.cuda, "cudart") as cudart,
++            mock.patch.object(torch, "empty", return_value=buffer) as allocate,
++        ):
++            for pin in (True, False):
++                got = ALLOC_MEMORY_FUNCS["cuda"](
++                    (8,), torch.uint8, "cpu", pin, allocator
++                )
++                self.assertIs(got, buffer)
++                allocate.assert_called_with(
++                    (8,), dtype=torch.uint8, device="cpu", pin_memory=pin
++                )
++                _cuda_host_unregister(got)
++            cudart.assert_not_called()
++            for source in (allocator, type(allocator)):
++                self.assertFalse(
++                    base._hugetlb_supported(source, torch.device("cuda:1"))
++                )
++
++    @unittest.skipUnless(torch.version.cuda and torch.cuda.is_available(), "requires CUDA")
++    def test_v4_cuda_host_alloc_views_survive_pool_destroy(self):
++        pages = torch.arange(16, dtype=torch.uint8, device="cuda").reshape(2, 8)
++        state = DSV4StateBufferInfo(pages=pages, ring_size=1, dtype=pages.dtype)
++        with (
++            envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(True),
++            base.host_memory_budget_scope(32),
++        ):
++            pools = (
++                DeepSeekV4PagedHostPool("swa", [pages], 8, 2, 1, "page_first_direct"),
++                DeepSeekV4StateHostPool("state", [state], 2, 1, "page_first_direct"),
++            )
++            for pool in pools:
++                view = pool.kv_buffer.view_as(pages)
++                view.copy_(pages, non_blocking=True)
++                pool.destroy()
++                self.assertTrue(view.is_pinned())
++                self.assertTrue(torch.equal(view.to(pages.device, non_blocking=True), pages))
++
++    def test_cuda_host_alloc_preserves_registration_and_storage_allocators(self):
++        for enabled, cuda_version, allocator_type in (
++            (False, "13.0", host_common.HostTensorAllocator),
++            (True, None, host_common.HostTensorAllocator),  # ROCm's "cuda" key
++            (True, "13.0", host_common.ShmHostTensorAllocator),
++        ):
++            with self.subTest(
++                enabled=enabled, cuda=cuda_version, allocator=allocator_type
++            ):
++                allocator = allocator_type()
++                with (
++                    envs.SGLANG_HICACHE_CUDA_HOST_ALLOC.override(enabled),
++                    mock.patch.object(torch.version, "cuda", cuda_version),
++                    mock.patch.object(
++                        host_common, "alloc_with_host_register"
++                    ) as register,
++                ):
++                    ALLOC_MEMORY_FUNCS["cuda"](
++                        (8,), torch.uint8, "cpu", True, allocator, 4
++                    )
++                    register.assert_called_once_with(
++                        (8,), torch.uint8, "cpu", True, allocator, 4
++                    )
++                    self.assertTrue(
++                        host_common.device_uses_allocator("cuda:0", allocator)
++                    )
++
+     def test_unregister_releases_every_registered_chunk_once(self):
+         gib = 1024**3
+         base = 0x10000000
+@@ -622,7 +692,7 @@ class TestHiCacheHostRegister(unittest.TestCase):
+         self.assertIs(ALLOC_MEMORY_FUNCS["xpu"], alloc_with_pin_memory_xpu)
+         self.assertIs(ALLOC_MEMORY_FUNCS["npu"], alloc_with_pin_memory_npu)
+         self.assertIs(ALLOC_MEMORY_FUNCS["musa"], alloc_with_pin_memory)
+-        # CUDA and ROCm ("cuda") keep the cudaHostRegister default.
++        # Other device keys keep the upstream registration fallback.
+         self.assertIs(ALLOC_MEMORY_FUNCS.default_factory(), alloc_with_host_register)
+ 
+ 
+diff --git a/test/registered/unit/models/test_deepseek_v41_cp_bounded_replay.py b/test/registered/unit/models/test_deepseek_v41_cp_bounded_replay.py
+index 72ff68d5974b84a2a15fdb2474a03d398e589a7a..34da9ba42187c9bef4f9c95a1162307fafd05fdb 100644
+--- a/test/registered/unit/models/test_deepseek_v41_cp_bounded_replay.py
++++ b/test/registered/unit/models/test_deepseek_v41_cp_bounded_replay.py
+@@ -409,6 +409,8 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
+         for backend in (Backend.DISABLED, Backend.BREAKABLE):
+             cfg = SimpleNamespace(
+                 enable_encoder_swa_bounded_replay=False,
++                enable_lora=False,
++                lora_paths=None,
+                 dsv4_attn_backend="auto",
+                 cuda_graph_config=SimpleNamespace(
+                     prefill=SimpleNamespace(backend=backend)
+diff --git a/test/registered/unit/models/test_deepseek_v4_lora_targets.py b/test/registered/unit/models/test_deepseek_v4_lora_targets.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d307ff890309ef792c38dae00a30517c1c3a83e
+--- /dev/null
++++ b/test/registered/unit/models/test_deepseek_v4_lora_targets.py
+@@ -0,0 +1,256 @@
++"""DeepSeek-V4 LoRA module-name gating and target dims, and supported attention execution paths."""
++
++import unittest
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import torch
++
++from sglang.srt.arg_groups import deepseek_v4_hook
++from sglang.srt.arg_groups.overrides import resolving_view
++from sglang.srt.lora.layers import ColumnParallelLinearWithLoRA
++from sglang.srt.model_executor.cuda_graph_config import (
++    Backend,
++    CudaGraphConfig,
++    PhaseConfig,
++)
++from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM as Model
++from sglang.srt.models.deepseek_v4 import MQALayer, _fuse_wqa_wkv
++from sglang.srt.runtime_context import get_context, override_platform
++from sglang.srt.server_args import ServerArgs
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++ADAPTER = ["adapter=/path/to/adapter"]
++# Ways to request LoRA: --lora-paths alone becomes --enable-lora only later,
++# in check_lora_server_args, so every guard must also catch it.
++LORA_REQUESTS = {
++    "enable_lora": {"enable_lora": True},
++    "lora_paths": {"lora_paths": ADAPTER},
++    "both": {"enable_lora": True, "lora_paths": ADAPTER},
++}
++# --enable-lora false with paths keeps LoRA off (the paths are ignored).
++LORA_DISABLED = {"enable_lora": False, "lora_paths": ADAPTER}
++
++
++def _server_args(**server_args):
++    args = ServerArgs(
++        model_path="local-deepseek-v41",
++        attention_backend="dsv4",
++        # Bounded replay needs eager or breakable prefill; use eager.
++        cuda_graph_config=CudaGraphConfig(
++            prefill=PhaseConfig(backend=Backend.DISABLED)
++        ),
++        **server_args,
++    )
++    args._model_config = SimpleNamespace(
++        hf_config=SimpleNamespace(model_type="deepseek_v41")
++    )
++    return args
++
++
++# DeepSeek-V4.1-Flash text config
++CONFIG = SimpleNamespace(
++    hidden_size=5120,
++    q_lora_rank=1280,
++    o_lora_rank=1024,
++    o_groups=8,
++    num_attention_heads=64,
++    head_dim=512,
++    moe_intermediate_size=2304,
++    n_shared_experts=1,
++)
++
++
++class TestDeepseekV4LoRATargets(CustomTestCase):
++    def test_only_attention_and_shared_expert_projections_are_wrapped(self):
++        wrapped = [
++            f"model.layers.3.self_attn.{leaf}"
++            for leaf in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b")
++        ] + [
++            "model.layers.3.mlp.shared_experts.gate_up_proj",
++            "model.layers.3.mlp.shared_experts.down_proj",
++        ]
++        # The indexer, compressor and Engram reuse the leaves wq_b / wkv.
++        skipped = [
++            "model.layers.3.self_attn.indexer.wq_b",
++            "model.layers.3.self_attn.compressor.wkv",
++            "model.layers.3.self_attn.indexer.compressor.wkv",
++            "model.layers.3.engram.wkv",
++            "model.layers.3.mlp.experts",
++            "model.layers.3.mlp.gate",
++            "model.embed_tokens",
++            "lm_head",
++        ]
++        for name in wrapped:
++            self.assertTrue(Model.should_apply_lora(Model, name), name)
++        for name in skipped:
++            self.assertFalse(Model.should_apply_lora(Model, name), name)
++
++    def test_shared_expert_checkpoint_names_map_to_lora_targets(self):
++        name = Model.get_lora_target_module_name
++        prefix = "model.layers.3.mlp.shared_experts"
++        self.assertEqual(name(f"{prefix}.w1"), "gate_proj")
++        self.assertEqual(name(f"{prefix}.w2"), "down_proj")
++        self.assertEqual(name(f"{prefix}.w3"), "up_proj")
++        # Routed experts and attention keep their names.
++        for kept in ("model.layers.3.mlp.experts.w2", "model.layers.3.self_attn.wq_b"):
++            self.assertEqual(name(kept), kept)
++
++    def test_hidden_dims_follow_the_config(self):
++        model = SimpleNamespace(config=CONFIG)
++        expected = {
++            "wq_a": (5120, 1280),
++            "wq_b": (1280, 64 * 512),
++            "wkv": (5120, 512),
++            "wo_a": (64 * 512 // 8, 8 * 1024),
++            "wo_b": (8 * 1024, 5120),
++            "gate_up_proj": (5120, 2 * 2304),
++            "down_proj": (2304, 5120),
++        }
++        for module, dims in expected.items():
++            self.assertEqual(Model.get_hidden_dim(model, module, 0), dims, module)
++
++
++class TestDecoderReplayUnderLoRA(CustomTestCase):
++    """Decoder SWA bounded replay runs the late layers over a per-request tail,
++    which the LoRA batch info does not describe, so LoRA turns it off."""
++
++    def _validate(self, **server_args):
++        args = _server_args(**server_args)
++        with patch(
++            "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
++            return_value=False,
++        ):
++            deepseek_v4_hook.validate_deepseek_v41_features(args)
++        return resolving_view(args).enable_decoder_swa_bounded_replay
++
++    @override_platform(is_cuda=True, is_hip=False)
++    def test_lora_resolves_replay_off(self):
++        self.assertTrue(self._validate())
++        self.assertTrue(self._validate(**LORA_DISABLED))
++        for name, lora in LORA_REQUESTS.items():
++            with self.subTest(name):
++                self.assertFalse(self._validate(**lora))
++
++    @override_platform(is_cuda=True, is_hip=False)
++    def test_explicit_replay_with_lora_is_rejected(self):
++        for name, lora in LORA_REQUESTS.items():
++            with self.subTest(name), self.assertRaisesRegex(ValueError, "LoRA"):
++                self._validate(enable_decoder_swa_bounded_replay=True, **lora)
++
++
++class TestMegaAttentionUnderLoRA(CustomTestCase):
++    """MegaAttention reads wq_b/wo_a directly, bypassing LoRA wrappers."""
++
++    def _default_backend(self, **server_args):
++        args = _server_args(
++            device="cuda", tp_size=1, kv_cache_dtype="fp8_e4m3", **server_args
++        )
++        with patch("sglang.srt.utils.device.is_sm100_supported", return_value=True):
++            return deepseek_v4_hook._default_dsv4_attention_backend(args)
++
++    def test_lora_never_defaults_to_mega(self):
++        self.assertEqual(self._default_backend(), "flashmla_mega")
++        args = _server_args(
++            device="cuda",
++            tp_size=2,
++            ep_size=2,
++            kv_cache_dtype="fp8_e4m3",
++            **LORA_REQUESTS["both"],
++        )
++        with patch("sglang.srt.utils.device.is_sm100_supported", return_value=True):
++            self.assertEqual(
++                deepseek_v4_hook._default_dsv4_attention_backend(args), "flashmla"
++            )
++        self.assertEqual(self._default_backend(**LORA_DISABLED), "flashmla_mega")
++        for name, lora in LORA_REQUESTS.items():
++            with self.subTest(name):
++                self.assertEqual(self._default_backend(**lora), "flashmla")
++
++    def test_explicit_mega_with_lora_raises_value_error(self):
++        for name, lora in LORA_REQUESTS.items():
++            args = _server_args(
++                device="cuda", tp_size=1, dsv4_attn_backend="flashmla_mega", **lora
++            )
++            with (
++                self.subTest(name),
++                patch("sglang.srt.utils.device.is_sm100_supported", return_value=True),
++                # only the backend checks are under test, not the KV dtype pass
++                patch.object(deepseek_v4_hook, "run_post_process_pass"),
++                self.assertRaisesRegex(
++                    ValueError, "flashmla_mega does not support LoRA"
++                ),
++            ):
++                deepseek_v4_hook.apply_deepseek_v4_defaults(
++                    args, "DeepseekV4ForCausalLM"
++                )
++
++
++class TestCpDecodeAttnTpUnderLoRA(CustomTestCase):
++    """Decode attention TP slices the raw linears, not a LoRA wrapper."""
++
++    def test_rejected_for_every_lora_request(self):
++        deepseek_v4_hook.validate_deepseek_v4_cp(
++            _server_args(enable_cp_decode_attn_tp=True, **LORA_DISABLED)
++        )
++        for name, lora in LORA_REQUESTS.items():
++            with (
++                self.subTest(name),
++                self.assertRaisesRegex(ValueError, "does not support LoRA"),
++            ):
++                deepseek_v4_hook.validate_deepseek_v4_cp(
++                    _server_args(enable_cp_decode_attn_tp=True, **lora)
++                )
++
++
++class TestEncoderReplayUnderLoRA(CustomTestCase):
++    @override_platform(is_cuda=True, is_hip=False)
++    def test_paths_only_is_rejected(self):
++        args = _server_args(enable_encoder_swa_bounded_replay=True, lora_paths=ADAPTER)
++        with self.assertRaisesRegex(ValueError, "encoder-swa-bounded-replay.*LoRA"):
++            deepseek_v4_hook.validate_deepseek_v41_features(args)
++
++
++class TestLoRAProjectionInputs(CustomTestCase):
++    def test_resolved_lora_keeps_separate_q_and_kv_targets(self):
++        for enabled in (False, True):
++            with (
++                self.subTest(enabled=enabled),
++                get_context().override_server_args(enable_lora=enabled),
++            ):
++                self.assertEqual(_fuse_wqa_wkv(True), not enabled)
++                self.assertFalse(_fuse_wqa_wkv(False))
++
++    def test_wq_b_receives_unquantized_normalized_input(self):
++        layer = SimpleNamespace(
++            wq_b=MagicMock(spec=ColumnParallelLinearWithLoRA),
++            q_norm=torch.nn.LayerNorm(4),
++        )
++        x = torch.arange(8.0).view(2, 4)
++        indexer_row, projection_row = MQALayer._normalize_q_lora(layer, x)
++        torch.testing.assert_close(indexer_row, layer.q_norm(x))
++        self.assertIs(indexer_row, projection_row)
++
++    def test_shared_expert_remains_separate_with_adapter(self):
++        with get_context().override_server_args(enable_lora=True):
++            self.assertIn(
++                "LoRA", Model.shared_experts_fusion_disable_reason(CONFIG, None)
++            )
++
++
++class TestWoAFusedQuantUnderLoRA(CustomTestCase):
++    def test_wrapped_wo_a_never_takes_the_fused_quant(self):
++        layer = SimpleNamespace(wo_a=MagicMock(spec=ColumnParallelLinearWithLoRA))
++        batch = SimpleNamespace(
++            forward_mode=SimpleNamespace(
++                is_decode=lambda: True, is_target_verify=lambda: False
++            )
++        )
++        self.assertIsNone(MQALayer._wo_a_quant_freqs(layer, batch, MagicMock()))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/spec/test_dspark_accept_tail.py b/test/registered/unit/spec/test_dspark_accept_tail.py
+index 57328c4aae439de95d5276bb1b925057bc34847c..0fa438ac7d43523ddf21ff3b5018bd6fb5f289b0 100644
+--- a/test/registered/unit/spec/test_dspark_accept_tail.py
++++ b/test/registered/unit/spec/test_dspark_accept_tail.py
+@@ -107,6 +107,15 @@ class TestAcceptTailParity(CustomTestCase):
+             self.assertTrue(
+                 torch.equal(got[field].cpu().long(), value.cpu().long()), field
+             )
++        # A full-width vocab lookup can consume rejected slots in a graph replay.
++        cols = torch.arange(STRIDE)[None, :]
++        expected = torch.zeros_like(graph.out_tokens)
++        accepted = cols[:, :-1] < graph.correct_len[:, None]
++        expected[:, :-1] = torch.where(accepted, draft_tokens, 0)
++        expected.scatter_(
++            1, graph.correct_len.long()[:, None], graph.bonus.to(expected.dtype)[:, None]
++        )
++        self.assertTrue(torch.equal(graph.out_tokens, expected))
+         self.assertEqual(
+             [site for site, _ in graph_sync.calls],
+             [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3,

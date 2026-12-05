@@ -1,0 +1,139 @@
+{
+  "schema": "phala.sglang.unified-stack.v1",
+  "upstream": {
+    "repository": "https://github.com/sgl-project/sglang",
+    "tag": "v1.0.0",
+    "commit": "168f85b3a1d85935da845cef2dd7fdd777329db1"
+  },
+  "engine": {
+    "repository": "https://github.com/Phala-Network/sglang",
+    "commit": "512106ae7d97e5a8403f409a26420bbd9314e98e",
+    "tree": "c2178acc25120e7e86f655723f340b24cff10a5b",
+    "version_line": "v1.0.0",
+    "navigation_branch": "deploy/deepseek-v41-tp2-v1.0.0"
+  },
+  "patches": [
+    {
+      "id": "v100-0001",
+      "path": "patches/models/deepseek/0001-confidential-tp2-engram-hicache-and-lora.patch",
+      "owner": "models/deepseek",
+      "title": "Port confidential DeepSeek TP2 Engram, native HiCache and LoRA to SGLang v1.0.0",
+      "source_parent": "168f85b3a1d85935da845cef2dd7fdd777329db1",
+      "source_commit": "0fc6771753956b685ea900226ae29ddb0a1f8004",
+      "result_tree": "304eaf93384f52845acd55ed7c9dd0993dfa1ca4",
+      "sha256": "8fff43cf06ae1d49c12fb318ebbdc2ae6346f21d0e62604b725958904cebfec5",
+      "apply_after": [],
+      "changed_files": [
+        "docs/docs/advanced_features/engram.mdx",
+        "docs/docs/advanced_features/hicache_best_practices.mdx",
+        "docs/docs/advanced_features/hicache_design.mdx",
+        "docs/docs/advanced_features/server_arguments.mdx",
+        "python/sglang/kernels/ops/embeddings/engram_gather.py",
+        "python/sglang/kernels/ops/lora/dense/sgemm_lora_a.py",
+        "python/sglang/kernels/ops/lora/dense/sgemm_lora_b.py",
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+        "python/sglang/srt/arg_groups/engram_config.py",
+        "python/sglang/srt/arg_groups/fields/exec_.py",
+        "python/sglang/srt/arg_groups/fields/memory.py",
+        "python/sglang/srt/environ.py",
+        "python/sglang/srt/layers/engram.py",
+        "python/sglang/srt/layers/engram_staging.py",
+        "python/sglang/srt/lora/backend/base_backend.py",
+        "python/sglang/srt/lora/backend/triton_backend.py",
+        "python/sglang/srt/lora/layers.py",
+        "python/sglang/srt/lora/lora.py",
+        "python/sglang/srt/lora/lora_manager.py",
+        "python/sglang/srt/lora/mem_pool.py",
+        "python/sglang/srt/lora/utils.py",
+        "python/sglang/srt/mem_cache/hicache_auto_size.py",
+        "python/sglang/srt/mem_cache/kv/memory/host_backing.py",
+        "python/sglang/srt/mem_cache/pool_host/base.py",
+        "python/sglang/srt/mem_cache/pool_host/common.py",
+        "python/sglang/srt/model_executor/model_runner.py",
+        "python/sglang/srt/models/deepseek_common/moe_transport.py",
+        "python/sglang/srt/models/deepseek_v4.py",
+        "test/manual/layers/test_engram_private_gpu.py",
+        "test/registered/unit/layers/test_engram_private.py",
+        "test/registered/unit/lora/test_deepseek_v4_adapter_loading.py",
+        "test/registered/unit/lora/test_grouped_wo_a_lora.py",
+        "test/registered/unit/mem_cache/test_hicache_auto_size.py",
+        "test/registered/unit/mem_cache/test_hicache_host_register.py",
+        "test/registered/unit/models/test_deepseek_v41_cp_bounded_replay.py",
+        "test/registered/unit/models/test_deepseek_v4_lora_targets.py",
+        "test/registered/unit/spec/test_dspark_accept_tail.py"
+      ]
+    },
+    {
+      "id": "v100-0002",
+      "path": "patches/common/0002-health-and-request-diagnostics.patch",
+      "owner": "common",
+      "title": "Preserve request ownership and operational diagnostics on SGLang v1.0.0",
+      "source_parent": "0fc6771753956b685ea900226ae29ddb0a1f8004",
+      "source_commit": "1e316020c110f1b3cadec63efecb34a9daa9115e",
+      "result_tree": "37e9fe89f504084a9d1a8dd55b3dce47ec8e1dad",
+      "sha256": "6d6e6dd0baa08e2db7dfcca501ed6b3ca36be58adadfb83a5fe7b8803c123030",
+      "apply_after": [
+        "v100-0001"
+      ],
+      "changed_files": [
+        "python/sglang/srt/entrypoints/http_server.py",
+        "python/sglang/srt/managers/schedule_batch.py",
+        "python/sglang/srt/managers/tokenizer_manager.py",
+        "python/sglang/srt/multimodal/media_io.py",
+        "python/sglang/srt/multimodal/multimodal_processor_mixin.py",
+        "test/registered/unit/entrypoints/test_ready.py",
+        "test/registered/unit/managers/test_tokenizer_manager_rid_cleanup.py",
+        "test/registered/unit/multimodal/test_base_processor_bad_input.py",
+        "test/registered/unit/observability/test_req_time_stats.py"
+      ]
+    },
+    {
+      "id": "v100-0003",
+      "path": "patches/models/deepseek/0003-reasoning-generation-and-visibility.patch",
+      "owner": "models/deepseek",
+      "title": "Honor explicit DeepSeek reasoning generation and visibility controls",
+      "source_parent": "1e316020c110f1b3cadec63efecb34a9daa9115e",
+      "source_commit": "a95f29e7168f29a446a504079cecf5328297135d",
+      "result_tree": "0fea967b85c8b09873e5233a399b46677073b0f4",
+      "sha256": "a335e423f2b78f88fcb4fee601f9f8993b7207b533ec2734c158d817f75a18f2",
+      "apply_after": [
+        "v100-0002"
+      ],
+      "changed_files": [
+        "python/sglang/srt/entrypoints/openai/protocol.py",
+        "python/sglang/srt/entrypoints/openai/serving_chat.py",
+        "python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py",
+        "test/registered/unit/entrypoints/openai/test_protocol.py",
+        "test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py"
+      ]
+    },
+    {
+      "id": "v100-0004",
+      "path": "patches/build/0004-versioned-sglang-image-publisher.patch",
+      "owner": "build",
+      "title": "Qualify and attest the upstream-versioned DeepSeek TP2 release image",
+      "source_parent": "a95f29e7168f29a446a504079cecf5328297135d",
+      "source_commit": "512106ae7d97e5a8403f409a26420bbd9314e98e",
+      "result_tree": "c2178acc25120e7e86f655723f340b24cff10a5b",
+      "sha256": "41ede08ff7339e7cf446ea0925afcf184fe6cb1e4abff9f845bbbf5072ec70f6",
+      "apply_after": [
+        "v100-0003"
+      ],
+      "changed_files": [
+        ".github/workflows/phala-source-check.yml",
+        "docker/phala/v1.0.0/dsv41-models/models.lock.json",
+        "docker/phala/v1.0.0/dsv41-models/prepare_models.py",
+        "docker/phala/v1.0.0/dsv41-models/test_prepare_models.py",
+        "docker/phala/v1.0.0/image.py",
+        "docker/phala/v1.0.0/promote.py",
+        "docker/phala/v1.0.0/qualify.sh",
+        "docker/phala/v1.0.0/review.sh"
+      ]
+    }
+  ],
+  "governor": {
+    "selected": false,
+    "embedded": false
+  },
+  "release_tag": "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r1"
+}
