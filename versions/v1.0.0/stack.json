@@ -7,8 +7,8 @@
   },
   "engine": {
     "repository": "https://github.com/Phala-Network/sglang",
-    "commit": "512106ae7d97e5a8403f409a26420bbd9314e98e",
-    "tree": "c2178acc25120e7e86f655723f340b24cff10a5b",
+    "commit": "33b95ed82af9c4dcb903ebc1c5764a6b01560e8d",
+    "tree": "ca095f8791948416954e88435e4f1735bb024a5d",
     "version_line": "v1.0.0",
     "navigation_branch": "deploy/deepseek-v41-tp2-v1.0.0"
   },
@@ -128,6 +128,48 @@
         "docker/phala/v1.0.0/promote.py",
         "docker/phala/v1.0.0/qualify.sh",
         "docker/phala/v1.0.0/review.sh"
+      ]
+    },
+    {
+      "id": "v100-0005",
+      "path": "patches/build/0005-linux-qualification-and-source-format.patch",
+      "owner": "build",
+      "title": "Load the vendor CUDA compatibility driver in CPU qualification",
+      "source_parent": "512106ae7d97e5a8403f409a26420bbd9314e98e",
+      "source_commit": "33b95ed82af9c4dcb903ebc1c5764a6b01560e8d",
+      "result_tree": "ca095f8791948416954e88435e4f1735bb024a5d",
+      "sha256": "debe4a8582a960f9797886bac0d88fdcc4d1f645d9d263eee8e0888b08fb4d8d",
+      "apply_after": [
+        "v100-0004"
+      ],
+      "changed_files": [
+        "docker/phala/v1.0.0/dsv41-models/prepare_models.py",
+        "docker/phala/v1.0.0/dsv41-models/test_prepare_models.py",
+        "docker/phala/v1.0.0/image.py",
+        "docker/phala/v1.0.0/promote.py",
+        "docker/phala/v1.0.0/qualify.sh",
+        "docker/phala/v1.0.0/review.sh",
+        "python/sglang/kernels/ops/embeddings/engram_gather.py",
+        "python/sglang/srt/arg_groups/deepseek_v4_hook.py",
+        "python/sglang/srt/entrypoints/openai/serving_chat.py",
+        "python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py",
+        "python/sglang/srt/layers/engram.py",
+        "python/sglang/srt/layers/engram_staging.py",
+        "python/sglang/srt/lora/backend/base_backend.py",
+        "python/sglang/srt/lora/utils.py",
+        "python/sglang/srt/multimodal/multimodal_processor_mixin.py",
+        "test/manual/layers/test_engram_private_gpu.py",
+        "test/registered/unit/entrypoints/openai/test_protocol.py",
+        "test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py",
+        "test/registered/unit/entrypoints/test_ready.py",
+        "test/registered/unit/layers/test_engram_private.py",
+        "test/registered/unit/lora/test_deepseek_v4_adapter_loading.py",
+        "test/registered/unit/lora/test_grouped_wo_a_lora.py",
+        "test/registered/unit/mem_cache/test_hicache_host_register.py",
+        "test/registered/unit/models/test_deepseek_v4_lora_targets.py",
+        "test/registered/unit/multimodal/test_base_processor_bad_input.py",
+        "test/registered/unit/observability/test_req_time_stats.py",
+        "test/registered/unit/spec/test_dspark_accept_tail.py"
       ]
     }
   ],
