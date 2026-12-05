@@ -7,10 +7,10 @@
   },
   "engine": {
     "repository": "https://github.com/Phala-Network/sglang",
-    "commit": "8379f658f240f6b9a2955c6da60491e5d08d5063",
-    "tree": "43916e270384fc2d5c33810c1aaad7533a5d0125",
+    "commit": "540bb641d1faca1cbff33d6f914388341d056e2a",
+    "tree": "19b148192364b600aca2ecfdf73ebc11905258a0",
     "version_line": "v1.0.0",
-    "navigation_branch": "release/deepseek-v100-tp2-r2"
+    "navigation_branch": "release/deepseek-v100-tp2-r3"
   },
   "patches": [
     {
@@ -223,11 +223,81 @@
         "docker/phala/v1.0.0/image.py",
         "docker/phala/v1.0.0/review.sh"
       ]
+    },
+    {
+      "id": "v100-0009",
+      "path": "patches/models/deepseek/0009-managed-host-allocation-gpu-contract.patch",
+      "owner": "models/deepseek",
+      "title": "Validate HiCache storage against the native CUDA host allocation type",
+      "source_parent": "b6f5ce85b289918844c4dc5aaff0867eacd687c6",
+      "source_commit": "3e3a9c0f7172d4f8bc39b1843b9daf33d01f4c89",
+      "result_tree": "bd3bddf01720bb4000137ea6255cde7bb98b98e1",
+      "source_range_base": "8379f658f240f6b9a2955c6da60491e5d08d5063",
+      "sha256": "a80fda1d1575c40e696fa03930aafeef6701c610a421624a8feb3ee9aa589f32",
+      "apply_after": [
+        "v100-0008"
+      ],
+      "changed_files": [
+        "test/registered/unit/mem_cache/test_hicache_host_register.py"
+      ]
+    },
+    {
+      "id": "v100-0010",
+      "path": "patches/common/0010-priority-hrrn-and-fcfs-fallback.patch",
+      "owner": "common",
+      "title": "Restore priority-aware HRRN for DeepSeek on SGLang v1.0.0",
+      "source_parent": "3e3a9c0f7172d4f8bc39b1843b9daf33d01f4c89",
+      "source_commit": "f5f8e4e80b48b63acb30d792638f4242001cd8e8",
+      "result_tree": "929cf3f694fbbfcad19439d6684d2d1fd6d0ee63",
+      "sha256": "dd548608c07b96f4385314782c005520ad822e79df7c5bde45f170c9014858fd",
+      "apply_after": [
+        "v100-0009"
+      ],
+      "changed_files": [
+        "python/sglang/srt/arg_groups/validation_hook.py",
+        "python/sglang/srt/managers/schedule_policy.py",
+        "test/registered/unit/managers/test_schedule_policy.py"
+      ]
+    },
+    {
+      "id": "v100-0011",
+      "path": "patches/build/0011-production-argument-validation-and-private-image.patch",
+      "owner": "build",
+      "title": "Qualify the resolved production arguments and the private r3 image",
+      "source_parent": "f5f8e4e80b48b63acb30d792638f4242001cd8e8",
+      "source_commit": "544fe4f64a43cc09120a20af6c3e4b5e9ec75475",
+      "result_tree": "c4b597cc635c6b9be94ea009169f0809be55bf52",
+      "sha256": "9584839488ca625f9b046d39a5d0dbf8264086548f708c3d414694b1dbaa64f1",
+      "apply_after": [
+        "v100-0010"
+      ],
+      "changed_files": [
+        ".github/workflows/phala-source-check.yml",
+        "docker/phala/v1.0.0/image.py",
+        "docker/phala/v1.0.0/qualify.sh",
+        "docker/phala/v1.0.0/review.sh"
+      ]
+    },
+    {
+      "id": "v100-0012",
+      "path": "patches/common/0012-assert-the-observable-hrrn-queue-order.patch",
+      "owner": "common",
+      "title": "Assert the admitted HRRN order and the caller queue contract",
+      "source_parent": "544fe4f64a43cc09120a20af6c3e4b5e9ec75475",
+      "source_commit": "540bb641d1faca1cbff33d6f914388341d056e2a",
+      "result_tree": "19b148192364b600aca2ecfdf73ebc11905258a0",
+      "sha256": "8fbb3f9362cf238aad348f76d56001fed4769f437b0c86678cc47f96754ad27b",
+      "apply_after": [
+        "v100-0011"
+      ],
+      "changed_files": [
+        "test/registered/unit/managers/test_schedule_policy.py"
+      ]
     }
   ],
   "governor": {
     "selected": false,
     "embedded": false
   },
-  "release_tag": "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r2"
+  "release_tag": "sglang-v1.0.0-phala-deepseek-v4.1-tp2-r3"
 }
